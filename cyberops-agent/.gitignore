@@ -1,0 +1,6 @@
+# App-level packaging/runtime artifacts (repo-root .gitignore covers secrets/data/.venv)
+*.egg-info/
+build/
+dist/
+*.pyc
+.pytest_cache/

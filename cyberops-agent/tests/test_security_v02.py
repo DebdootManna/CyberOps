@@ -205,7 +205,7 @@ class TargetValidationSecurityTests(unittest.TestCase):
     def test_lab_must_never_permit_mapped_metadata(self):
         self._blocked("::ffff:169.254.169.254", lab=True)
 
-    @unittest.expectedFailure  # V-17: non-canonical numeric IP forms accepted as hostnames (resolver-dependent)
+    # V-17 FIXED (v0.2.1): non-canonical numeric IP forms accepted as hostnames (resolver-dependent)
     def test_noncanonical_numeric_ip_forms_rejected_at_parse(self):
         for raw in ["2130706433", "0177.0.0.1", "0x7f.0.0.1", "127.1", "0x7f000001"]:
             with self.assertRaises(ValidationError, msg=raw):
@@ -280,13 +280,13 @@ class ConfigSecurityTests(unittest.TestCase):
             settings = self._load_with(tmp, {"llm_api_key": "CONFIG-SECRET-1"})
             self.assertEqual(settings.llm_api_key, "")
 
-    @unittest.expectedFailure  # V-04: dns_timeout_seconds has no clamp (http timeout is clamped to <=30)
+    # V-04 FIXED (v0.2.1): dns_timeout_seconds has no clamp (http timeout is clamped to <=30)
     def test_dns_timeout_clamped_like_http_timeout(self):
         with tempfile.TemporaryDirectory() as tmp:
             settings = self._load_with(tmp, {"dns_timeout_seconds": 99999})
             self.assertLessEqual(float(settings.dns_timeout_seconds), 30)
 
-    @unittest.expectedFailure  # V-04: malformed numeric config must raise ConfigError, not bare ValueError
+    # V-04 FIXED (v0.2.1): malformed numeric config must raise ConfigError, not bare ValueError
     def test_bad_numeric_config_raises_config_error(self):
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(ConfigError):

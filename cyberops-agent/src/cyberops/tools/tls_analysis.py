@@ -255,6 +255,10 @@ class TlsAnalysisTool:
             lab_ip = False
         if s.allow_private_lab_targets and lab_ip:
             validation_mode = "not-checked (lab opt-in: private target, verification skipped)"
+        elif used >= budget:
+            # V-11: budget exhausted before the verification probe — this is
+            # "not checked", never a validation *failure* finding.
+            validation_mode = "not-checked (handshake budget exhausted before verification probe)"
         else:
             verified = do_probe(verify=True)
             if verified is None:

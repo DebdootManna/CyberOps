@@ -121,7 +121,7 @@ class ProviderTests(unittest.TestCase):
             def __exit__(self, *a):
                 return False
 
-            def read(self):
+            def read(self, size=-1):
                 return json.dumps({"choices": [{"message": {"content":
                     '{"capabilities": ["tls-security-analysis"], "target": "example.com"}'}}]}).encode()
 

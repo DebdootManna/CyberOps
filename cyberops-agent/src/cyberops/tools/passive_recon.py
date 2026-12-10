@@ -26,10 +26,18 @@ _RESOLVE_CAP = 200
 
 
 # -- default fetchers ----------------------------------------------------------
-def _urllib_json(url: str, timeout: float, user_agent: str) -> dict | list:
+MAX_JSON_BYTES = 2_000_000
+
+
+def _urllib_json(url: str, timeout: float, user_agent: str,
+                 max_bytes: int = MAX_JSON_BYTES) -> dict | list:
+    """Bounded JSON fetch (V-14): never read an unbounded response body."""
     req = urllib.request.Request(url, headers={"User-Agent": user_agent, "Accept": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8", "replace"))
+        data = resp.read(max_bytes)
+        if len(data) == max_bytes and resp.read(1):
+            raise ValueError(f"response exceeds {max_bytes}-byte bound")
+        return json.loads(data.decode("utf-8", "replace"))
 
 
 def _validated_dns_name(name: object) -> str | None:
@@ -160,7 +168,11 @@ def parse_ct(entries: list, apex: str, cap: int) -> dict:
     for cert_id, names in raw_names_per_cert.items():
         # A cert covering many unrelated registrable domains is a bundled CDN
         # cert: those names are probable false positives (grade Unconfirmed).
-        registrable = {".".join(sorted(n.split("."))[-2:]) for n in names if "." in n}
+        # V-05: registrable domain = last two labels in order (approximation:
+        # public-suffix lists such as co.uk are not consulted — a cert for
+        # a.example.co.uk + b.other.co.uk would collide, erring toward
+        # "shared", the safe direction).
+        registrable = {".".join(n.split(".")[-2:]) for n in names if "." in n}
         shared = len(registrable) > 3 or len(names) > 25
         cert_name_counts[cert_id] = len(names)
         if shared:
@@ -218,7 +230,7 @@ class PassiveReconTool:
         tool_info = {"name": "cyberops-passive-recon", "version": _v,
                      "binary": "python-stdlib + dig(if present)"}
         if self.executor is not None and "dig" in self.executor.registered:
-            tool_info = {"name": "cyberops-passive-recon", "version": "0.1.0",
+            tool_info = {"name": "cyberops-passive-recon", "version": "0.2.1",
                          **self.executor.binary_info("dig")}
 
         # RDAP (Tier 0)

@@ -37,6 +37,19 @@ failures surface as `audit_errors` in outcomes instead of vanishing.
 Redaction terms + retention days are config (`configs/default.json` /
 `CYBEROPS_REDACTION_TERMS`, `CYBEROPS_EVIDENCE_RETENTION_DAYS`, CLI `prune`).
 
+## v0.2.1 resolution status (for your audit-doc update)
+
+All 18 findings in `V02SECURITYAUDIT.md` are fixed and regression-tested as
+of v0.2.1 (155 tests, zero expected failures): the 8 priority items were
+independently verified in the prior pass; V-02/V-04/V-05/V-08/V-10/V-11/
+V-13/V-14/V-15/V-17 were fixed in this pass, plus the local-NAT64 residual
+from V-18 verification. Please update the acceptance table in your audit
+doc accordingly — Agent 1 has not edited `docs/security/`. Also note for
+`SECURITYTESTING.md`: CVSS is now invocable (`cyberops cvss`, offline,
+score-free) and the HTTP catalogue gained a CORS wildcard/credentials
+observation; both are covered in `tests/test_final.py`.
+The loopback demo walkthrough is at `docs/architecture/DEMO-WALKTHROUGH.md`.
+
 ## Open items for Agent 2 / owner
 
 - Severity-catalogue sign-off (unchanged from v0.1 report).

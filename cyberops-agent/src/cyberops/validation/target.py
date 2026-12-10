@@ -194,6 +194,19 @@ def parse_target(raw: str, *, allow_path: bool = False) -> ValidatedTarget:
             pass
     if not is_ip_literal:
         labels = hostname.split(".")
+        # V-17: reject non-canonical numeric IPv4 forms (2130706433,
+        # 0177.0.0.1, 0x7f.0.0.1, 127.1, 0x7f000001). Resolvers differ on
+        # these across stacks; canonical literals were handled above, so
+        # any all-numeric/hex label set here is an obfuscated IP form.
+        def _numeric_label(lab: str) -> bool:
+            low = lab.lower()
+            return low.isdigit() or (
+                low.startswith("0x") and len(low) > 2
+                and all(c in "0123456789abcdef" for c in low[2:]))
+        if all(_numeric_label(l) for l in labels):
+            raise ValidationError(
+                f"non-canonical numeric IP form rejected: {hostname!r} "
+                "(use canonical dotted-quad or a hostname)")
         if len(labels) < 1 or any(not _valid_label(l) for l in labels):
             raise ValidationError(f"hostname labels are invalid: {hostname!r}")
         if len(hostname) > 253:

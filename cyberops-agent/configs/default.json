@@ -5,7 +5,7 @@
   "http_body_cap_bytes": 65536,
   "tls_handshake_budget": 20,
   "ct_max_names": 500,
-  "user_agent": "CyberOps/0.1.0 (+local-assessment; authorised-targets-only)",
+  "user_agent": "CyberOps/0.2.1 (+local-assessment; authorised-targets-only)",
   "evidence_dir": "data/evidence",
   "audit_log": "data/audit.jsonl",
   "llm_provider": "mock",

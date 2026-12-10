@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cyberops"
-version = "0.1.0"
+version = "0.2.1"
 description = "CyberOps — authorised, evidence-led security assessment automation (passive recon, HTTP/TLS checks, structured reporting)"
 readme = "README.md"
 requires-python = ">=3.11"

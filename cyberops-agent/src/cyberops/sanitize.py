@@ -71,7 +71,21 @@ def redact_obj(value, terms: list[str] | tuple[str, ...] = ()):
     return value
 
 
+def sanitize_header_value(value: object, max_chars: int = 256) -> str:
+    """Single-line printable-ASCII header value (V-02 CRLF injection guard).
+
+    Truncates at the first CR/LF (rather than joining lines), then keeps
+    printable ASCII only — injected pseudo-headers are dropped entirely.
+    """
+    text = "" if value is None else str(value)
+    first_line = text.split("\r")[0].split("\n")[0]
+    cleaned = "".join(c for c in first_line if 32 <= ord(c) < 127)
+    return cleaned[:max_chars].strip()
+
+
 def quote_as_data(value: object, max_chars: int = MAX_FIELD_CHARS) -> str:
-    """Render untrusted text for a report: code span, backticks neutralised."""
-    text = sanitize_text(value, max_chars).replace("`", "'")
+    """Render untrusted text for a report: code span, backticks neutralised,
+    and Markdown link syntax broken up (V-10) so evidence text such as
+    ``[x](https://…)`` can never become a live link even inside the span."""
+    text = sanitize_text(value, max_chars).replace("`", "'").replace("](", "] (")
     return f"`{text}`"

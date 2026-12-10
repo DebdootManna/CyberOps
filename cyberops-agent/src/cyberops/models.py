@@ -18,6 +18,27 @@ ATTESTATION_STATEMENT = (
 )
 
 
+def verify_evidence_dict(data: dict) -> bool:
+    """Recompute the V-07 full-record hash over a stored evidence dict.
+
+    Mirrors EvidenceRecord.finish: payload = whole record minus
+    raw_output_sha256, with each finding's derived evidence_ref excluded.
+    Returns False (never raises) on any mismatch or malformed input.
+    """
+    try:
+        if not isinstance(data, dict) or not data.get("raw_output_sha256"):
+            return False
+        payload = {k: v for k, v in data.items() if k != "raw_output_sha256"}
+        payload["findings"] = [
+            {kk: vv for kk, vv in f.items() if kk != "evidence_ref"}
+            if isinstance(f, dict) else f
+            for f in payload.get("findings", []) or []
+        ]
+        return canonical_sha256(payload) == data["raw_output_sha256"]
+    except Exception:
+        return False
+
+
 def utcnow_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -137,8 +158,13 @@ class EvidenceRecord:
         if redact_terms:
             result = redact_obj(result, redact_terms)
             errors = redact_obj(list(errors or []), redact_terms)
-            findings = [Finding(**redact_obj(f.to_dict(), redact_terms))  # type: ignore[arg-type]
-                        for f in (findings or [])]
+            # V-15: redact Finding *values* field-by-field — never keys, so a
+            # term matching a field name cannot crash reconstruction.
+            findings = [
+                Finding(**{k: (redact_obj(v, redact_terms) if isinstance(v, str) else v)
+                           for k, v in f.to_dict().items()})
+                for f in (findings or [])
+            ]
         self.result = result
         self.errors = list(errors or [])
         self.findings = list(findings or [])

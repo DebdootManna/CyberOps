@@ -1,6 +1,6 @@
 # CyberOps — Architecture (Agent 1)
 
-Status: implemented v0.1.0 foundation · 2026-12-09
+Status: implemented v0.2.1 · 2026-12-10 (see v0.2.1 report)
 
 ## 1. Decision summary
 
@@ -193,6 +193,21 @@ budget tests (TLS handshake count, HTTP redirect cap).
   (`reporting/html_report.py`, CLI `--html`, API `report_html`).
 - Tool-boundary sanitisation now applies even to injected transports/probes
   (HTTP headers, TLS cert fields), not only to the default transports.
+
+## 7b. v0.2.1 addendum (2026-12-10)
+
+All 18 audit findings (V-01…V-18) are now fixed and regression-tested
+(155 tests, zero expected failures): strict OmniRoute URL parsing, env-only
+credentials, config validation/clamps, UA CRLF guard, shared-cert and
+dig-argv hardening, full-record evidence hash + `verify` command, run-id
+path validation, exact-host report matching, Markdown/HTML injection
+neutralisation, TLS budget-vs-failure distinction, lab-verification scoping
+per pinned IP, shared injection heuristic, bounded response reads,
+values-only Finding redaction, non-canonical-IP rejection, and embedded-IPv4
+(mapped/6to4/Teredo/NAT64 incl. local-use) metadata blocking. The CVSS
+advisory skill gained a real offline invocation (`cyberops cvss`, vector +
+FIRST link, never a numeric score); the HTTP catalogue gained a CORS
+wildcard/credentials observation. See `v0.2.1-IMPLEMENTATION-REPORT.md`.
 
 ## 8. Open decisions carried forward (not blocking v0.1)
 

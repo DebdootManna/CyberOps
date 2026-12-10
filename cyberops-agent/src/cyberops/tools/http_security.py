@@ -17,7 +17,7 @@ from urllib.parse import urljoin
 from ..config import Settings
 from ..errors import ToolError
 from ..models import Finding
-from ..sanitize import sanitize_list, sanitize_text
+from ..sanitize import looks_like_instruction, sanitize_header_value, sanitize_list, sanitize_text
 from ..validation.target import ValidatedTarget, parse_target, resolve_and_check
 from .catalogues import http_catalogue
 
@@ -45,6 +45,9 @@ def default_fetch(ip: str, hostname: str, port: int, path: str, method: str,
                   body_cap: int) -> dict:
     """One raw HTTP/1.1 exchange over a pinned-IP TLS socket."""
     ctx = ssl.create_default_context() if verify_tls else ssl._create_unverified_context()
+    # V-02 defence in depth: never interpolate CR/LF into the request head,
+    # even if a caller bypasses Settings.load sanitisation.
+    user_agent = sanitize_header_value(user_agent) or "CyberOps"
     raw = socket.create_connection((ip, port), timeout=timeout)
     try:
         raw.settimeout(timeout)
@@ -187,8 +190,9 @@ class HttpSecurityTool:
 
         headers = [(sanitize_text(k, 128), sanitize_text(v, 512)) for k, v in final["headers"]]
         checks, findings = http_catalogue(int(final["status"]), headers)
+        # V-13: same shared heuristic as the DNS path (strong payloads caught).
         suspicious = [sanitize_text(v, 256) for _k, v in headers
-                      if "ignore" in v.lower() and "instruction" in v.lower()]
+                      if looks_like_instruction(v)]
         result = {
             "redirect_chain": chain,
             "final_status": final["status"],

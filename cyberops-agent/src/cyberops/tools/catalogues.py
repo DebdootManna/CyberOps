@@ -169,6 +169,37 @@ def http_catalogue(status: int, headers: list[tuple[str, str]]) -> tuple[list[di
                                       vals[0], "(optionally minimise version detail)",
                                       "Optionally reduce banner detail; do not treat as a vulnerability."))
 
+    # CORS observation (single response only; no Origin was sent, so origin
+    # reflection cannot be assessed here — that stays explicitly not checked).
+    acao = _hdr(headers, "Access-Control-Allow-Origin")
+    acac = _hdr(headers, "Access-Control-Allow-Credentials")
+    if acao:
+        val = acao[0].strip()
+        creds = bool(acac and acac[0].strip().lower() == "true")
+        if val == "*" and creds:
+            add(_check("cors_wildcard_credentials", "present", f"ACAO=* ACAC={acac[0]}",
+                       "wildcard origin must not be combined with credentials", "Medium"))
+            findings.append(_finding(
+                "cors_wildcard_credentials",
+                "Wildcard CORS origin combined with credentials", "Medium",
+                "Catalogue: ACAO:* with Access-Control-Allow-Credentials:true is a dangerous "
+                "misconfiguration pattern (credentialed cross-origin reads intended for any site)",
+                f"Access-Control-Allow-Origin: {val}; Access-Control-Allow-Credentials: {acac[0]}",
+                "explicit origin allowlist; credentials only for trusted origins",
+                "Restrict Access-Control-Allow-Origin to named trusted origins when credentials are allowed."))
+        elif val == "*":
+            add(_check("cors_allow_origin_wildcard", "observed", val,
+                       "explicit origin allowlist preferred", "Low"))
+            findings.append(_finding(
+                "cors_allow_origin_wildcard", "Wildcard CORS origin allowed", "Low",
+                "Catalogue: ACAO:* exposes responses to any origin (content-dependent)",
+                "Access-Control-Allow-Origin: *", "explicit origin allowlist",
+                "Scope CORS to the origins that need access."))
+        else:
+            add(_check("cors_allow_origin", "observed", val, "recorded (no Origin sent; reflection not assessed)"))
+    else:
+        add(_check("cors_allow_origin", "absent", "", "absent is the same-origin default (no finding)"))
+
     ctype = _hdr(headers, "Content-Type")
     if not ctype:
         add(_check("content_type", "absent", "", "Content-Type present", "Informational"))

@@ -12,6 +12,25 @@ from ..models import utcnow_iso
 from ..sanitize import quote_as_data, sanitize_text
 
 _SEVERITY_ORDER = {"High": 0, "Medium": 1, "Low": 2, "Informational": 3}
+
+_MD_SPECIALS = "\\`*_{}[]()#<>|"
+
+
+def md_escape(value: object) -> str:
+    """Neutralise Markdown control syntax in untrusted dynamic text (V-10)."""
+    text = sanitize_text(value, 1024)
+    out = []
+    for ch in text:
+        if ch in _MD_SPECIALS:
+            out.append("\\" + ch)
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _code_span(value: object) -> str:
+    """Backtick-safe code span for identifiers (check names, capabilities)."""
+    return "`" + sanitize_text(value, 256).replace("`", "'") + "`"
 _TIER_NAMES = {0: "Tier 0 (registry/CT data only)", 1: "Tier 1 (DNS-only)",
                2: "Tier 2 (single/budgeted contact)", 3: "Tier 3 (active)"}
 
@@ -96,54 +115,54 @@ def build_report(records: list[dict], assumptions: list[str] | None = None,
 
 def render_markdown(report: dict) -> str:
     lines: list[str] = []
-    lines.append(f"# Security Assessment Report — {report.get('target','')}")
+    lines.append(f"# Security Assessment Report — {md_escape(report.get('target',''))}")
     lines.append("")
     lines.append(f"- Generated (UTC): {report.get('generated_at','')}")
-    lines.append(f"- Capabilities run: {', '.join(report.get('capabilities_run', [])) or '(none)'}")
-    lines.append(f"- Contact tiers: {', '.join(report.get('contact_tiers', [])) or '(none)'}")
+    lines.append(f"- Capabilities run: {md_escape(', '.join(report.get('capabilities_run', [])) or '(none)')}")
+    lines.append(f"- Contact tiers: {md_escape(', '.join(report.get('contact_tiers', [])) or '(none)')}")
     lines.append("- Evidence: " + "; ".join(
         f"{e.get('run_id')} sha256:{str(e.get('raw_output_sha256',''))[:16]}…"
         for e in report.get("evidence_refs", [])) or "(none)")
     lines.append("")
     lines.append("## Executive summary")
     for item in report.get("executive_summary", []):
-        lines.append(f"- {item}")
+        lines.append(f"- {md_escape(item)}")
     lines.append("")
     lines.append("## Findings")
     if not report.get("findings"):
         lines.append("_No findings in the supplied evidence._")
     for f in report.get("findings", []):
-        lines.append(f"### [{f.get('severity','?')}] {f.get('title','')}")
-        lines.append(f"- Check: `{f.get('check','')}` · Capability: `{f.get('capability','')}`")
-        lines.append(f"- Severity basis: {f.get('severity_basis','')}")
+        lines.append(f"### [{md_escape(f.get('severity','?'))}] {md_escape(f.get('title',''))}")
+        lines.append(f"- Check: {_code_span(f.get('check',''))} · Capability: {_code_span(f.get('capability',''))}")
+        lines.append(f"- Severity basis: {md_escape(f.get('severity_basis',''))}")
         lines.append(f"- Observed: {quote_as_data(f.get('observed',''))}")
         if f.get("expected"):
-            lines.append(f"- Expected: {f.get('expected')}")
-        lines.append(f"- Evidence: `{f.get('evidence_ref','')}`")
+            lines.append(f"- Expected: {md_escape(f.get('expected'))}")
+        lines.append(f"- Evidence: {_code_span(f.get('evidence_ref',''))}")
         if f.get("timestamp"):
             lines.append(f"- Evidence timestamp (UTC): {f.get('timestamp')}")
         if f.get("remediation"):
-            lines.append(f"- Remediation: {f.get('remediation')}")
+            lines.append(f"- Remediation: {md_escape(f.get('remediation'))}")
         lines.append("")
     lines.append("## Not checked / inconclusive")
     if report.get("not_checked"):
         for item in report["not_checked"]:
-            lines.append(f"- {item}")
+            lines.append(f"- {md_escape(item)}")
     else:
         lines.append("- Nothing recorded as not checked in the supplied evidence.")
     lines.append("")
     lines.append("## Leads to verify (unconfirmed)")
     if report.get("leads"):
         for lead in report["leads"]:
-            lines.append(f"- {lead.get('type','lead')}: {sanitize_text(lead.get('note') or lead.get('host') or '', 512)} "
-                         f"(evidence `{lead.get('evidence_ref','')}`)")
+            lines.append(f"- {md_escape(lead.get('type','lead'))}: {md_escape(lead.get('note') or lead.get('host') or '')} "
+                         f"(evidence {_code_span(lead.get('evidence_ref',''))})")
     else:
         lines.append("- None recorded.")
     lines.append("")
     lines.append("## Assumptions")
     if report.get("assumptions"):
         for a in report["assumptions"]:
-            lines.append(f"- [ASSUMED] {a}")
+            lines.append(f"- [ASSUMED] {md_escape(a)}")
     else:
         lines.append("- None.")
     lines.append("")

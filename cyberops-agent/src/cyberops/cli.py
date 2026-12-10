@@ -84,6 +84,21 @@ def main(argv: list[str] | None = None) -> int:
                          help="retention window in days (default: configs/default.json)")
     p_prune.add_argument("--apply", action="store_true", help="actually delete (default is dry-run)")
 
+    from .tools.cvss_advisory import ALLOWED as _CVSS_ALLOWED
+    p_cvss = sub.add_parser("cvss", help="CVSS v4.0 vector advisory (offline; never computes a numeric score)")
+    for _metric, _values in _CVSS_ALLOWED.items():
+        p_cvss.add_argument(f"--{_metric.lower()}", required=True, choices=sorted(_values),
+                            help=f"base metric {_metric}")
+    p_cvss.add_argument("--description", required=True,
+                        help="exploitable weakness: attacker capability -> impact (operator-attested)")
+    p_cvss.add_argument("--assume", action="append", default=[],
+                        help="metric name whose value is assumed (repeatable; recorded as [ASSUMED])")
+    p_cvss.add_argument("--attester", default="", help="your name/identity for the evidence record")
+    p_cvss.add_argument("--json", action="store_true")
+
+    p_verify = sub.add_parser("verify", help="verify a stored evidence record's integrity hash")
+    p_verify.add_argument("run_id")
+
     # Honour --allow-private-lab in any position (before or after subcommand).
     raw_argv = list(argv) if argv is not None else sys.argv[1:]
     lab_flag = "--allow-private-lab" in raw_argv
@@ -106,6 +121,44 @@ def main(argv: list[str] | None = None) -> int:
             for path in doomed:
                 print(f"{verb}: {path}")
             print(f"{len(doomed)} evidence file(s) older than {days} day(s) {verb}.")
+            return 0
+        if args.command == "verify":
+            from .evidence.store import EvidenceStore
+            store = EvidenceStore(settings.evidence_path())
+            ok = store.verify_run(args.run_id)
+            print(f"{args.run_id}: {'VALID' if ok else 'INVALID — hash mismatch (record was modified)'}")
+            return 0 if ok else 1
+        if args.command == "cvss":
+            from .audit import AuditLog
+            from .evidence.store import EvidenceStore
+            from .models import Authorisation, EvidenceRecord
+            from .tools.cvss_advisory import ORDER, build_vector
+            metrics = {k: getattr(args, k.lower()) for k in ORDER}
+            result = build_vector(metrics, args.description, assumed=args.assume)
+            auth = Authorisation(target_as_supplied="cvss-advisory (offline)",
+                                 attester=args.attester or "unspecified")
+            from . import __version__ as _ver
+            record = EvidenceRecord.start(
+                "cvss-scoring-advisory", "cvss-advisory (offline)", 0, auth,
+                {"name": "cvss-advisory", "cyberops_version": _ver},
+                provenance={"source": "cli", "provider": settings.llm_provider})
+            record.finish(result, arguments=[result["vector"]],
+                          redact_terms=settings.redaction_terms)
+            store = EvidenceStore(settings.evidence_path())
+            path = store.save(record)
+            AuditLog(settings.audit_path(), settings.redaction_terms).record(
+                "cvss_vector_built", run_id=record.run_id, vector=result["vector"])
+            if args.json:
+                print(json.dumps({"result": result, "evidence_path": str(path),
+                                  "run_id": record.run_id}, indent=2, sort_keys=True))
+            else:
+                for key in ORDER:
+                    flag = " [ASSUMED]" if key in result["assumed_metrics"] else ""
+                    print(f"{key}: {result['metrics'][key]}{flag}")
+                print(f"Vector: {result['vector']}")
+                print(f"FIRST calculator (official numeric score): {result['calculator_url']}")
+                print("No numeric score is computed by CyberOps — use the FIRST calculator above.")
+                print(f"Evidence: {path}", file=sys.stderr)
             return 0
         if args.command == "skills":
             registry = SkillRegistry(settings.skills_path())

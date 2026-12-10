@@ -9,10 +9,10 @@ Phase 1 capabilities (contact tiers per `docs/security/SECURITYCAPABILITIES.md`)
 | Capability | Tier | What it does |
 |---|---|---|
 | `passive-recon` | 0–1 | RDAP registration, DNS baseline (+DMARC/SPF/CAA as published), crt.sh Certificate Transparency candidates with confidence grading. Never contacts the target's web servers. |
-| `http-security-analysis` | 2 | One budgeted HTTPS request (≤5 same-host redirects, body discarded): HSTS/CSP/clickjacking/MIME headers, cookie flags, banners — catalogue severities, never auto-Critical. |
+| `http-security-analysis` | 2 | One budgeted HTTPS request (≤5 same-host redirects, body discarded): HSTS/CSP/clickjacking/MIME headers, cookie flags, CORS wildcard/credential observation, banners — catalogue severities, never auto-Critical. |
 | `tls-security-analysis` | 2 | Budgeted ordinary TLS handshakes (default 6, cap 20): certificate validation/SAN/expiry/key/signature, negotiated cipher, TLS version floor. No exploit probes. |
 | `security-reporting` | offline | Evidence JSON → structured JSON + Markdown report (citations, mandatory not-checked, leads labelled). |
-| `cvss-scoring-advisory` | offline | CVSS v4.0 vector from a vulnerability description (FIRST calculator link; never computes a score; refuses hardening gaps). |
+| `cvss-scoring-advisory` | offline | CVSS v4.0 vector from explicit metrics + an attested impact description via `cyberops cvss` (FIRST calculator link; never computes a score; refuses hardening gaps and missing/guessed metrics). Not NL-routed. |
 
 Skills follow the [Agent Skills specification](https://agentskills.io/specification)
 (`skills/<id>/SKILL.md` + optional `references/`, plus a machine-readable
@@ -39,6 +39,9 @@ cyberops run --capability tls-analysis --target example.com \
 cyberops prune --days 90            # dry-run list of evidence past retention
 cyberops prune --days 90 --apply    # actually delete it
 cyberops report --target example.com                                 # report from existing evidence
+cyberops cvss --av N --ac L --at N --pr N --ui N --vc H --vi N --va N \
+    --sc N --si N --sa N --description "Unauthenticated remote attacker reads confidential records"
+cyberops verify run-20260101T000000Z-ab12cd34                        # evidence integrity check
 ```
 
 Without `pip install`, use `PYTHONPATH=src python3 -m cyberops.cli ...`.
@@ -50,8 +53,15 @@ pip install -e ".[api]"
 uvicorn cyberops.api.app:app --host 127.0.0.1 --port 8000
 # GET /health  GET /skills  GET /skills/{id}
 # POST /commands      {"command":"Analyse the TLS configuration of example.com","attested":true,"attester":"You","approved":true}
-# POST /assessments   {"capability":"http-security-analysis","target":"example.com","attested":true,"attester":"You"}
+# POST /assessments   {"capability":"http-security-analysis","target":"example.com","attested":true,"attester":"You","approved":true}
 ```
+
+> **API authentication limitation:** the API has **no authentication or
+> authorization layer** of its own — attestation/approval fields are
+> operator assertions, not verified identities. Bind it to loopback only
+> (`--host 127.0.0.1`) on a single-operator machine; never expose it to a
+> LAN or public interface. Evidence is stored as plaintext JSON under
+> `data/evidence/` (git-ignored, not encrypted) — protect it accordingly.
 
 ## Safety model (enforced in code, covered by tests)
 
@@ -102,17 +112,17 @@ runs. Development and tests make no OmniRoute calls.
 
 ```bash
 PYTHONPATH=src python3 -m unittest discover -s tests -v
-# Current result: 145 tests run; 134 pass and 11 are expected failures.
-# No unexpected successes or failures. Core suite uses the Python standard
-# library. One legacy engine test does best-effort DNS resolution for
-# example.com; tests do not contact target web servers. Run from this directory.
-# The 11 expected-failure tests track the still-open Low findings in
-# docs/security/V02SECURITYAUDIT.md (V-02/V-04/V-05/V-08/V-10/V-11/V-13/V-14/V-15/V-17).
+# Current result (v0.2.1): 155 tests run, all passing, zero expected
+# failures. Core suite uses the Python standard library, is offline, and
+# does not contact target web servers. Run from this directory.
 ```
 
-Manual lab check (own machine only): run a self-signed HTTPS server on
-127.0.0.1:443 (macOS requires a privileged bind for port 443, e.g. `sudo`), then
-`cyberops --allow-private-lab run --capability http-security-analysis --target localhost --attest --attester Lab`.
+Manual lab demo (own machine only): `PYTHONPATH=src python3 scripts/lab_demo.py`
+serves an intentionally weak loopback site on 127.0.0.1:8443 and writes
+evidence + `data/demo/report.{json,md,html}` (harness-only port: macOS needs
+a privileged bind for 443; on a host where you can bind 443, the real CLI
+path with `--allow-private-lab ... --target localhost --approve-tier2` works
+unchanged). See `docs/architecture/DEMO-WALKTHROUGH.md`.
 
 ## Layout
 

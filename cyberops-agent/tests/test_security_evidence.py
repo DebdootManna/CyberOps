@@ -91,7 +91,7 @@ class EvidenceStoreSecurityTests(unittest.TestCase):
             self.assertEqual(loaded["capability"], "passive-recon")
             self.assertIn(loaded["run_id"], loaded["findings"][0]["evidence_ref"])
 
-    @unittest.expectedFailure  # V-08: load() does not validate run_id -> path traversal outside evidence dir
+    # V-08 FIXED (v0.2.1): load() does not validate run_id -> path traversal outside evidence dir
     def test_load_rejects_path_traversal_run_ids(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = EvidenceStore(Path(tmp) / "evidence")
@@ -131,7 +131,7 @@ class RedactionTests(unittest.TestCase):
         # V-07 scheme: hash over the full (redacted) record, minus hash/refs.
         self.assertEqual(rec.raw_output_sha256, expected_full_hash(rec.to_dict()))
 
-    @unittest.expectedFailure  # V-15: redact_obj also rewrites dict KEYS; a term matching a field name crashes Finding(**dict)
+    # V-15 FIXED (v0.2.1): redact_obj also rewrites dict KEYS; a term matching a field name crashes Finding(**dict)
     def test_redaction_term_matching_field_name_does_not_crash(self):
         rec = record_with(findings=[Finding("c1", "t", "Low", "b", "obs")],
                           redact_terms=["title"])
@@ -216,7 +216,7 @@ class ReportSecurityTests(unittest.TestCase):
             titles = [f["title"] for f in out.report["findings"]]
             self.assertEqual(titles, ["FORexample"])
 
-    @unittest.expectedFailure  # V-10: finding titles from untrusted values enter Markdown unescaped
+    # V-10 FIXED (v0.2.1): finding titles from untrusted values enter Markdown unescaped
     def test_markdown_report_neutralises_untrusted_titles(self):
         _checks, findings = http_catalogue(
             200, [("Set-Cookie", "[pwn](https://evil.example/x)=1; Path=/")])

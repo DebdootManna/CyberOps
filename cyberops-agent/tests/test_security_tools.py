@@ -55,7 +55,7 @@ class CtParsingSecurityTests(unittest.TestCase):
         names = {c["hostname"] for c in ct["candidates"]}
         self.assertEqual(names, {"www.example.com"})
 
-    @unittest.expectedFailure  # V-05: registrable-domain computation sorts labels -> ordinary certs flagged shared
+    # V-05 FIXED (v0.2.1): registrable-domain computation sorts labels -> ordinary certs flagged shared
     def test_ordinary_single_domain_cert_not_flagged_shared(self):
         entries = load_fixture("ct_entries.json")["ordinary_single_domain_cert"]
         ct = parse_ct(entries, "example.com", 500)
@@ -108,7 +108,7 @@ class HttpTransportSecurityTests(unittest.TestCase):
             return responses.pop(0)
         return fetch
 
-    @unittest.expectedFailure  # V-13: HTTP path uses a narrower detector than sanitize.looks_like_instruction
+    # V-13 FIXED (v0.2.1): HTTP path uses a narrower detector than sanitize.looks_like_instruction
     def test_http_injection_detector_catches_strong_payloads(self):
         payloads = load_fixture("injection_payloads.json")["strong"]
         for payload in payloads:
@@ -130,7 +130,7 @@ class HttpTransportSecurityTests(unittest.TestCase):
         checks = {c["check"] for c in out["result"]["checks"]}
         self.assertIn("hsts_present", checks)
 
-    @unittest.expectedFailure  # V-02: User-Agent from config is interpolated into the request unsanitised (CRLF injection)
+    # V-02 FIXED (v0.2.1): User-Agent from config is interpolated into the request unsanitised (CRLF injection)
     def test_user_agent_crlf_cannot_inject_headers(self):
         captured = {}
 
@@ -241,7 +241,7 @@ class TlsSecurityTests2(unittest.TestCase):
             "signature_algorithm": "sha256WithRSAEncryption",
             "key": {"type": "RSA", "bits": 2048}}
 
-    @unittest.expectedFailure  # V-11: budget exhausted before verification -> false Medium cert_validation finding
+    # V-11 FIXED (v0.2.1): budget exhausted before verification -> false Medium cert_validation finding
     def test_budget_exhaustion_is_not_reported_as_validation_failure(self):
         s = settings()
         s.tls_handshake_budget = 1
@@ -294,7 +294,7 @@ class ExecutorSecurityTests(unittest.TestCase):
 
 
 class UnboundedReadTests(unittest.TestCase):
-    @unittest.expectedFailure  # V-14: RDAP/CT JSON fetched with unbounded resp.read()
+    # V-14 FIXED (v0.2.1): RDAP/CT JSON fetched with unbounded resp.read()
     def test_ct_fetch_reads_with_bound(self):
         import cyberops.tools.passive_recon as pr
 

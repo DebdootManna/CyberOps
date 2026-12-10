@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .errors import ConfigError
+from .sanitize import sanitize_header_value
 
 _TRUE = {"1", "true", "yes", "on"}
 
@@ -20,7 +21,7 @@ class Settings:
     http_body_cap_bytes: int = 65536
     tls_handshake_budget: int = 20
     ct_max_names: int = 500
-    user_agent: str = "CyberOps/0.1.0 (+local-assessment; authorised-targets-only)"
+    user_agent: str = "CyberOps/0.2.1 (+local-assessment; authorised-targets-only)"
     evidence_dir: str = "data/evidence"
     audit_log: str = "data/audit.jsonl"
     llm_provider: str = "mock"  # mock | omniroute (future, off by default)
@@ -76,12 +77,24 @@ class Settings:
         if os.environ.get("CYBEROPS_ALLOW_PRIVATE_LAB", "").strip().lower() in _TRUE:
             s.allow_private_lab_targets = True
         # Clamp budgets to safe ceilings regardless of config tampering.
-        s.http_max_redirects = max(0, min(int(s.http_max_redirects), 5))
-        s.tls_handshake_budget = max(1, min(int(s.tls_handshake_budget), 20))
-        s.ct_max_names = max(1, min(int(s.ct_max_names), 500))
-        s.http_body_cap_bytes = max(0, min(int(s.http_body_cap_bytes), 65536))
-        if not (0 < float(s.http_timeout_seconds) <= 30):
+        # V-04: malformed numerics raise ConfigError (not bare ValueError),
+        # and dns_timeout_seconds gets the same 0-30s window as HTTP.
+        try:
+            s.http_max_redirects = max(0, min(int(s.http_max_redirects), 5))
+            s.tls_handshake_budget = max(1, min(int(s.tls_handshake_budget), 20))
+            s.ct_max_names = max(1, min(int(s.ct_max_names), 500))
+            s.http_body_cap_bytes = max(0, min(int(s.http_body_cap_bytes), 65536))
+            s.http_timeout_seconds = float(s.http_timeout_seconds)
+            s.dns_timeout_seconds = float(s.dns_timeout_seconds)
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(f"invalid numeric configuration value: {exc}") from exc
+        if not (0 < s.http_timeout_seconds <= 30):
             s.http_timeout_seconds = 10.0
+        if not (0 < s.dns_timeout_seconds <= 30):
+            s.dns_timeout_seconds = 5.0
+        # V-02: User-Agent is interpolated into HTTP requests — single-line it.
+        s.user_agent = sanitize_header_value(s.user_agent) or \
+            "CyberOps (+local-assessment; authorised-targets-only)"
         s.evidence_retention_days = max(0, int(s.evidence_retention_days))
         if not isinstance(s.redaction_terms, list):
             s.redaction_terms = []

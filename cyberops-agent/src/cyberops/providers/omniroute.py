@@ -67,7 +67,11 @@ class OmniRouteProvider:
         )
         try:
             with self._opener(req, timeout=timeout) as resp:
-                payload = json.loads(resp.read().decode("utf-8", "replace"))
+                # V-14: bounded read (2 MB), same pattern as passive-recon.
+                data = resp.read(2_000_000)
+                if len(data) == 2_000_000 and resp.read(1):
+                    raise ProviderError("OmniRoute response exceeds 2 MB bound")
+                payload = json.loads(data.decode("utf-8", "replace"))
         except Exception as exc:  # network/JSON errors -> suggestion unavailable
             raise ProviderError(f"OmniRoute call failed: {exc}") from exc
         try:

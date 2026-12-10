@@ -19,6 +19,23 @@ Primary source: FIRST CVSS v4.0 specification,
 <https://www.first.org/cvss/specification-document>. If this skill and the
 spec disagree, the spec wins; say so.
 
+## How to invoke in CyberOps
+
+Offline only — this skill is **not** NL-routed and takes no target. Invoke via
+`cyberops cvss` with all 11 base metrics stated explicitly (nothing is
+guessed; list any operator-assumed metrics with `--assume`), e.g.:
+
+    cyberops cvss --av N --ac L --at N --pr N --ui N --vc H --vi N --va N \
+        --sc N --si N --sa N --assume SC --assume SI --assume SA \
+        --description "Unauthenticated remote attacker reads confidential records" \
+        --attester "Your Name"
+
+It validates metric values against FIRST v4.0, prints the canonical vector
+plus the FIRST calculator link, saves an evidence record and audit entry, and
+**never computes a numeric score** (implementation:
+`src/cyberops/tools/cvss_advisory.py`). A description that does not state an
+exploitable attacker-capability → impact chain is refused.
+
 ## Gate checks (before scoring anything)
 
 1. **Is it an exploitable vulnerability?** If the input is a hardening gap
