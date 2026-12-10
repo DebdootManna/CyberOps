@@ -307,7 +307,7 @@ class AssessmentAgent:
             self._emit(f"Planning next assessment action ({self._iterations_used}/{self.budget.max_iterations}).")
             try:
                 message = self.provider.chat(messages, tools=schemas, tool_choice="auto",
-                                             timeout=min(45.0, remaining))
+                                             timeout=min(90.0, remaining))
             except ProviderError as exc:
                 self._provider_error = sanitize_text(exc, 300)
                 self._obs("omniroute_chat", self.tools.target.url,
@@ -710,5 +710,8 @@ class AssessmentAgent:
         self._run_loop(target, hosts, mode)
         report = self._report(target, sorted(hosts), mode)
         self._save(report)
-        self._emit("Assessment complete; evidence-backed report saved.")
+        if self._completed:
+            self._emit("Assessment complete; evidence-backed report saved.")
+        else:
+            self._emit("Assessment incomplete; partial evidence-backed report saved.")
         return report

@@ -230,8 +230,10 @@ class OmniRouteReadinessTests(unittest.TestCase):
             name = "test-fake"
             model = "limited-test-model"
             provider_info = {"provider": name, "model": model}
+            timeout = None
 
-            def chat(self, *_args, **_kwargs):
+            def chat(self, *_args, **kwargs):
+                self.timeout = kwargs.get("timeout")
                 raise ProviderError("OmniRoute rate limit reached")
 
         with tempfile.TemporaryDirectory() as tmp, LabServer() as site:
@@ -241,11 +243,15 @@ class OmniRouteReadinessTests(unittest.TestCase):
             provider = LimitedProvider()
             registry = SkillRegistry(settings.skills_path())
             registry.discover()
+            progress = []
             agent = AssessmentAgent(settings, registry, provider, budget=AgentBudget(max_iterations=2),
-                                    progress=lambda _message: None, provider_verified=True)
+                                    progress=progress.append, provider_verified=True)
             report = agent.run(site.url, ["127.0.0.1"], mode="quick",
                                attester="test operator", attested=True, allow_private_lab=True)
             self.assertFalse(report["executive_summary"]["agent_completed"])
+            self.assertGreater(provider.timeout, 45.0)
+            self.assertIn("Assessment incomplete; partial evidence-backed report saved.", progress)
+            self.assertNotIn("Assessment complete; evidence-backed report saved.", progress)
             self.assertTrue(any(x["tool"] == "omniroute_chat"
                                 and "rate limit" in x["error"] for x in report["errors_and_inconclusive"]))
             self.assertTrue(Path(report["report_paths"]["json"]).is_file())

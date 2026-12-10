@@ -188,7 +188,7 @@ def main(argv: list[str] | None = None) -> int:
         print("Reports:")
         for kind, path in report["report_paths"].items():
             print(f"  {kind}: {path}")
-        return 0
+        return 0 if report["executive_summary"]["agent_completed"] else 1
     except (CyberOpsError, LifecycleError, OSError, RuntimeError, EOFError) as exc:
         print(f"CyberOps could not start the assessment: {sanitize(str(exc))}", file=sys.stderr)
         return 1
