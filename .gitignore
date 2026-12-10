@@ -1,6 +1,8 @@
 .env
 .env.*
 !.env.example
+# This checked example contains no credential values; keep other .env.* ignored.
+!omniroute/.env.selfhost.example
 
 *.sqlite
 *.sqlite-shm

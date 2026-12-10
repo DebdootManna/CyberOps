@@ -111,10 +111,11 @@ runs. Development and tests make no OmniRoute calls.
 ## Tests
 
 ```bash
-PYTHONPATH=src python3 -m unittest discover -s tests -v
-# Current result (v0.2.1): 155 tests run, all passing, zero expected
-# failures. Core suite uses the Python standard library, is offline, and
-# does not contact target web servers. Run from this directory.
+PYTHONPATH=src ../.venv/bin/python -m unittest discover -s tests -v
+# Current productization result: 177 tests run, all passing, zero expected
+# failures, zero unexpected successes, and zero unexpected failures. The
+# suite requires the root setup command for optional ASGI contract coverage.
+# Run from this directory. One legacy test performs best-effort DNS lookup.
 ```
 
 Manual lab demo (own machine only): `PYTHONPATH=src python3 scripts/lab_demo.py`

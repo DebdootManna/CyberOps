@@ -4,10 +4,10 @@ Owned by Agent 2 (independent security validation). Deterministic and
 offline: injected transports/resolvers/fakes only, IP-literal public
 targets (no real DNS), temp dirs for evidence/audit.
 
-Known-defect tests are marked @unittest.expectedFailure with a V-xx id
-matching docs/security/V02SECURITYAUDIT.md. When Agent 1 fixes the defect,
-the unexpected success fails the suite — remove the marker and keep the
-test as a regression test.
+V-xx ids trace the verified fixes to docs/security/V02SECURITYAUDIT.md.
+Historical expected-failure regressions were promoted to ordinary passing
+tests after their fixes; no test in the current suite is marked
+@unittest.expectedFailure.
 """
 
 import json

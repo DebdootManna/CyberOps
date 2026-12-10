@@ -1,5 +1,12 @@
 # v0.2 Independent Security Audit — Findings & Agent 1 Handoff
 
+> **Superseding status (2026-12-10):** this document preserves the original
+> audit findings, severity-at-discovery labels, and point-in-time handoff
+> language below. All 18 listed findings were subsequently closed in v0.2.1;
+> the V-18 fix includes local-use NAT64 `64:ff9b:1::/48`. The 155-test v0.2.1
+> baseline had zero expected failures. See `SECURITYTESTING.md` for the
+> current productization suite and `THREATMODEL.md` for the current controls.
+
 > Auditor: Agent 2 (security research/testing). Implementation: Agent 1.
 > Method: full code read of `src/cyberops/**`, `skills/**`, configs, and
 > existing tests; baseline test run; targeted offline probes; new

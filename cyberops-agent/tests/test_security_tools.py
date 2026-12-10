@@ -8,6 +8,7 @@ must be removed (test kept) when Agent 1 fixes the underlying defect.
 import json
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from cyberops.config import Settings
 from cyberops.errors import ToolError
@@ -103,6 +104,13 @@ class PassiveReconInjectionTests(unittest.TestCase):
 
 
 class HttpTransportSecurityTests(unittest.TestCase):
+    def test_connect_oserror_is_normalized_to_tool_error(self):
+        with patch.object(http_mod.socket, "create_connection",
+                          side_effect=ConnectionRefusedError("connection refused")):
+            with self.assertRaisesRegex(ToolError, "connection failed: connection refused"):
+                default_fetch(PUBLIC_IP, "example.com", 443, "/", "HEAD",
+                              "CyberOps", 1, True, 1024)
+
     def _fake_fetch(self, responses):
         def fetch(ip, hostname, port, path, method, ua, timeout, verify, cap):
             return responses.pop(0)

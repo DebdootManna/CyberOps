@@ -1,0 +1,15 @@
+{
+  "dashboard_host": "127.0.0.1",
+  "dashboard_port": 8765,
+  "api_port": 8766,
+  "auto_open_browser": true,
+  "auto_start_omniroute": false,
+  "auto_start_docker": false,
+  "startup_timeout_seconds": 45,
+  "shutdown_timeout_seconds": 10,
+  "health_check_interval_seconds": 5,
+  "provider": "mock",
+  "omniroute_base_url": "http://127.0.0.1:20128/v1",
+  "omniroute_health_url": "http://127.0.0.1:20128/api/health",
+  "omniroute_compose_file": "omniroute/docker-compose.selfhost.yml"
+}

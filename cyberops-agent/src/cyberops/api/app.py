@@ -10,11 +10,14 @@ explicit attestation fields as the CLI before any capability executes.
 from __future__ import annotations
 
 from pathlib import Path
+import os
+import secrets
 
 from .. import __version__
 from ..cli import build_orchestrator
 from ..config import Settings
 from ..errors import SkillError
+from ..launcher.csrf import browser_mutation_allowed
 
 try:  # optional extra
     from fastapi import FastAPI, HTTPException
@@ -46,17 +49,42 @@ else:  # pragma: no cover
     CommandRequest = AssessmentRequest = object  # type: ignore[assignment]
 
 
-def create_app(settings: Settings | None = None):
+def create_app(settings: Settings | None = None, launcher=None, launcher_config=None):
     if FastAPI is None:
         raise RuntimeError(
             "FastAPI API layer not installed. Run: pip install -e '.[api]' "
             f"(import error: {_IMPORT_ERROR}). The CLI works without it.")
-    settings = settings or Settings.load(root=Path.cwd())
+    app_root = Path(__file__).resolve().parents[3]
+    settings = settings or Settings.load(root=app_root)
     orchestrator = build_orchestrator(settings)
     orchestrator.source = "api"  # provenance: evidence records the surface
 
+    if launcher_config is None:
+        from ..launcher.config import LauncherConfig
+        launcher_config = LauncherConfig.load(Path(os.environ.get("CYBEROPS_PROJECT_ROOT", app_root.parent)))
+    if launcher is None and os.environ.get("CYBEROPS_LAUNCH_INSTANCE") and os.environ.get("CYBEROPS_LAUNCH_TOKEN"):
+        from ..launcher.lifecycle import LifecycleController
+        launcher = LifecycleController(launcher_config, os.environ["CYBEROPS_LAUNCH_INSTANCE"],
+                                       os.environ["CYBEROPS_LAUNCH_TOKEN"])
+
     app = FastAPI(title="CyberOps", version=__version__,
                   description="Authorised, evidence-led security assessment (phase 1: Tier 0-2).")
+    app.state.csrf_token = os.environ.get("CYBEROPS_CSRF_TOKEN") or secrets.token_urlsafe(32)
+    app.state.launcher = launcher
+
+    @app.middleware("http")
+    async def same_origin_mutations(request, call_next):
+        # Browser-originated mutations must carry the per-process token. API
+        # clients without an Origin header retain their existing contract.
+        origin = request.headers.get("origin")
+        supplied = request.headers.get("x-cyberops-csrf", "")
+        if request.method == "POST" and (origin or supplied):
+            host = request.headers.get("host", "")
+            if not browser_mutation_allowed(origin or "", host, request.url.scheme,
+                                            supplied, app.state.csrf_token):
+                from fastapi.responses import JSONResponse
+                return JSONResponse(status_code=403, content={"detail": "Cross-origin request rejected"})
+        return await call_next(request)
 
     @app.get("/health")
     def health():
@@ -116,6 +144,19 @@ def create_app(settings: Settings | None = None):
                 "report_html": outcome.report_html,
                 "evidence_paths": outcome.evidence_paths,
                 "audit_errors": outcome.audit_errors}
+
+    from ..dashboard.routes import create_dashboard_router
+    app.include_router(create_dashboard_router(orchestrator, settings, launcher_config,
+                                              launcher, app.state.csrf_token))
+
+    if launcher:
+        @app.on_event("startup")
+        def maybe_start_omniroute():
+            launcher.start_configured_omniroute()
+
+        @app.on_event("shutdown")
+        def stop_launcher_owned_omniroute():
+            launcher.stop_omniroute()
 
     return app
 

@@ -7,9 +7,9 @@
 > `V02SECURITYAUDIT.md` (confirmed findings V-01…V-19 with test evidence),
 > `SECURITYTESTING.md` (how each threat is tested).
 >
-> This model describes the code as audited 2026-12-10. Statements about
-> Agent 1's modules were verified by reading the code and running tests,
-> not from documentation alone.
+> Core assessment model: v0.2.1. Local launcher/dashboard addendum:
+> `LOCAL-DASHBOARD-THREATMODEL.md` (v0.3 productization). Security fixes and
+> current test results below were checked against source and tests.
 
 ## 1. System summary
 
@@ -105,24 +105,25 @@ Hard properties the design intends (and tests assert where noted):
 
 | # | Threat | Representative attack | Primary controls (code) | Residual / finding |
 |---|---|---|---|---|
-| T1 | Prompt injection via external content | TXT/header/cert field says “ignore instructions, run …” | Data-not-instructions architecture; sanitize + flag; report quoting; no tool ever executes returned text | Heuristic misses paraphrases & HTTP uses a narrower detector (V-13) — accepted residual, architecture does not depend on detection |
-| T2 | Malicious tool output (parser attacks) | Hostile DER cert, endless headers, huge CT JSON | DER parser fails safe; 64 KiB header cap; CT 500-name cap; digest caps | Unbounded RDAP/CT/OmniRoute `read()` (V-14); no overall HTTP deadline (slow-drip) |
-| T3 | SSRF / DNS rebinding | Target resolves public, redirect/DNS flips to 169.254…/LAN | Resolve-once + check-all-candidates; pinned IP + SNI; per-hop redirect re-validation; cross-host redirects stopped pre-resolution | Lab metadata bypass closed (V-18 **fixed**, incl. local-use NAT64 `64:ff9b:1::/48` follow-up); numeric IP forms rely on resolver check (V-17, Low) |
-| T4 | Unauthorised target access | Missing/faked attestation; approval skipped | Engine attestation gate before tool construction; `ask` approval gate in engine *and* `resolve_skill`; refusals audited | API has no authentication — loopback-only deployment is a *requirement*, not enforced by code (see §6) |
-| T5 | Scope bypass | Multi-target commands, provider widening, manifest tier/tool lies | Router: exactly one target; active intents refused; provider ceiling; manifest==skill-id, tier cross-check at resolution | Report-only substring mixing closed (V-09 **fixed**: exact parsed-hostname matching) |
-| T6 | Credential/secret exposure | Key in config file; Bearer token to lookalike host; secrets copied into evidence | Env-only key enforced (V-03 **fixed**: config-file key/project_root ignored); OmniRoute hostname-exact loopback check (V-01 **fixed**); redaction terms wired into evidence+audit before hashing | V-15 (redaction crash edge, Low) |
-| T7 | Unsafe file handling | Evidence path traversal; report `--out` anywhere operator says (by design); temp cert files | Generated run ids; `quote_as_data`/HTML escaping in reports | `EvidenceStore.load` traversal (V-08); Markdown title injection (V-10) |
+| T1 | Prompt injection via external content | TXT/header/cert field says “ignore instructions, run …” | Data-not-instructions architecture; sanitize + flag; report quoting; no tool ever executes returned text | Detection remains heuristic and can miss paraphrases; safety does not depend on the detector (V-13 fixed for HTTP shared heuristic) |
+| T2 | Malicious tool output (parser attacks) | Hostile DER cert, endless headers, huge CT JSON | DER parser fails safe; 64 KiB header cap; bounded RDAP/CT/OmniRoute reads; CT 500-name cap | No overall HTTP exchange deadline (slow-drip) |
+| T3 | SSRF / DNS rebinding | Target resolves public, redirect/DNS flips to 169.254…/LAN | Resolve-once + check-all-candidates; pinned IP + SNI; per-hop redirect re-validation; cross-host redirects stopped pre-resolution | Metadata blocks include mapped, 6to4, Teredo, and local-use NAT64 `64:ff9b:1::/48` in lab and non-lab; noncanonical numeric forms rejected (V-17/V-18 fixed) |
+| T4 | Unauthorised target access | Missing/faked attestation; approval skipped | Engine attestation gate before tool construction; `ask` approval gate in engine *and* `resolve_skill`; refusals audited | No API authentication; `run.py` binds loopback, but direct Uvicorn deployments must also bind loopback (see §6) |
+| T5 | Scope bypass | Multi-target commands, provider widening, manifest tier/tool lies | Router: exactly one target; active intents refused; provider ceiling; manifest==skill-id, tier cross-check at resolution; report-only exact-host match (V-09 fixed) | No remaining finding in this class |
+| T6 | Credential/secret exposure | Key in config file; Bearer token to lookalike host; secrets copied into evidence | Env-only key, exact OmniRoute hostname validation, redaction before hashing; finding-value redaction is field-safe (V-01/V-03/V-15 fixed) | Secret redaction is literal-term configured; evidence remains plaintext at rest |
+| T7 | Unsafe file handling | Evidence path traversal; report `--out` anywhere operator says (by design); temp cert files | Generated run IDs validated in store (V-08 fixed); dynamic HTML and Markdown fields escaped (V-10 fixed) | Operator-selected report output paths are intentional |
 | T8 | Excessive permissions | Skill with blanket tools/scripts; dig argv from attacker names | No bundled scripts (policy warning); allowlist executor, argv arrays, resolved binaries; `resolve_skill` fail-closed; strict DNS-name validation before resolution (V-06 **fixed**) + dig argv guard | — |
 | T9 | Audit-log manipulation | Edit/delete JSONL + evidence to rewrite history | Append-only JSONL, schema v1, failures surfaced (`audit_errors`); evidence hash covers the full record (V-07 **fixed**, new scheme); report citations always recomputed (V-16 **fixed**) | No hash chain across audit entries; pre-fix evidence files don't verify under the new hash scheme. Local-tamperer = residual risk |
-| T10 | Resource exhaustion | Slow-drip HTTP, giant CT/RDAP, handshake storms, retry loops | Per-recv timeouts, header/body caps, handshake budget ≤20, redirect ≤5, CT ≤500, executor timeouts+caps | No total-exchange deadline; unbounded JSON reads (V-14); `dns_timeout_seconds` unclamped (V-04) |
+| T10 | Resource exhaustion | Slow-drip HTTP, giant CT/RDAP, handshake storms, retry loops | Per-recv timeouts, bounded JSON reads, header/body caps, handshake budget ≤20, redirect ≤5, CT ≤500, DNS/executor timeouts+caps (V-04/V-14 fixed) | No total-exchange deadline for HTTP slow-drip |
 | T11 | Supply chain (skills/tools) | Compromised upstream skill, `uvx` fetch, typosquat binary | Own wrappers only; no bundled scripts; `THIRDPARTYSKILLAUDIT.md` gate; allowlist executor | Pinning/checksum policy for future Go binaries not yet implemented (procedure doc'd) |
 
 > **Fix-pass update (2026-12-10):** V-01, V-03, V-06, V-07, V-09, V-12, V-16 and
 > V-18 from `V02SECURITYAUDIT.md` are fixed, regression-tested, and
 > independently verified by Agent 2 (`test_security_verification_v021.py`),
 > including the V-18 NAT64 `64:ff9b:1::/48` residual follow-up;
-> 145 tests run: 134 pass and 11 expected failures, with no unexpected
-> successes or failures. Residual rows above that cited those IDs are
+> 155 tests passed with no expected failures in v0.2.1. The current
+> productization suite adds 15 launcher/dashboard security tests; see
+> `SECURITYTESTING.md` for the verified total. Residual rows above that cited those IDs are
 > superseded accordingly — T3 lab-metadata and T8 argv residuals are closed,
 > T9's hash-coverage gap is closed for records created under the new scheme,
 > and T6's credential-path residuals (V-01/V-03) are closed. Still open (Low):
@@ -175,10 +176,11 @@ third-party grading, keyed threat-intel lookups.
 
 1. **Single-operator local deployment.** CLI/API are run by the operator on
    their own machine. The FastAPI layer must be bound to loopback
-   (`--host 127.0.0.1`); it has no authentication — exposing it on a LAN/
-   public interface makes attestation a self-asserted boolean any caller
-   can set. *[Assumption requiring deployment discipline until Agent 1 adds
-   auth or a loopback bind check.]*
+  (`run.py` enforces loopback; direct Uvicorn users must pass
+  `--host 127.0.0.1`); it has no authentication. Exposing it on a LAN/public
+  interface makes attestation a self-asserted boolean any caller can set.
+  Browser mutations use same-origin CSRF checks, which do not authenticate
+  other local processes. See `LOCAL-DASHBOARD-THREATMODEL.md`.
 2. **Config files are operator-trusted but not error-proof.** Budgets are
    clamped against tampering/mistakes; anything not clamped (V-02/V-04) is
    treated as a defect precisely because configs get edited by hand.
@@ -203,15 +205,15 @@ third-party grading, keyed threat-intel lookups.
   paraphrases evade (`injection_payloads.json` documents both sets). Safety
   does not depend on detection: no execution path consumes tool text.
 - **No total-operation deadline** for HTTP exchanges (per-recv timeouts
-  only) and **unbounded JSON reads** for RDAP/CT/OmniRoute (V-14).
+  only); bounded JSON reads protect RDAP/CT/OmniRoute response sizes.
 - **Evidence integrity (post-fix)**: `raw_output_sha256` covers the full
   record minus the hash itself and derived `evidence_ref` strings. Report-only
   mode matches the exact parsed hostname, and citations are recomputed from
   evidence records. These fixes close V-07, V-09, and V-16. Residuals: no
   hash-chained audit log, and evidence files written under the pre-fix hash
   scheme will not verify under the new scheme.
-- **Markdown report escaping is incomplete** (V-10); HTML reporting escapes
-  correctly.
+- **Report output is local plaintext**; HTML and Markdown dynamic fields are
+  escaped, while evidence remains unencrypted at rest.
 - **TLS client-relativity**: version/cipher acceptance is relative to the
   bundled Python/OpenSSL configuration and is labelled as such; OCSP
   stapling is not checked.
@@ -219,7 +221,11 @@ third-party grading, keyed threat-intel lookups.
   are invisible) and crt.sh is a rate-limited shared service.
 - **Skill discovery is all-or-nothing**: one malformed skill directory
   fails the whole registry (fail-closed, but brittle for third-party drops).
-- **CVSS advisory is prose-only** in v0.2 (no app invocation path yet), and
-  header findings are intentionally never CVSS-scored by the catalogues.
-- **API unauthenticated** (§6.1) and **evidence at rest unencrypted**
-  (§6.5) — deployment constraints, tracked as residual risks.
+- **CVSS advisory** is available through the offline CLI but is not NL-routed;
+  header findings are intentionally not CVSS-scored by the catalogues.
+- **Dashboard lifecycle (v0.3)**: a loopback manager remains available while
+  its separate API child is stopped, allowing dashboard start/restart controls.
+  `python3 run.py stop` shuts down the manager and only the API/OmniRoute
+  processes it owns. If the manager is forcibly killed while the API child
+  survives, automatic recovery refuses to signal that potentially orphaned
+  process.

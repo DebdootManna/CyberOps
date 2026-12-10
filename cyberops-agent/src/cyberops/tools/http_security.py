@@ -48,8 +48,10 @@ def default_fetch(ip: str, hostname: str, port: int, path: str, method: str,
     # V-02 defence in depth: never interpolate CR/LF into the request head,
     # even if a caller bypasses Settings.load sanitisation.
     user_agent = sanitize_header_value(user_agent) or "CyberOps"
-    raw = socket.create_connection((ip, port), timeout=timeout)
     try:
+        # Include connect() itself in the transport error boundary. Connection
+        # refusal and route failures happen before a socket object exists.
+        raw = socket.create_connection((ip, port), timeout=timeout)
         raw.settimeout(timeout)
         with ctx.wrap_socket(raw, server_hostname=hostname) as sock:
             alpn = sock.selected_alpn_protocol()
