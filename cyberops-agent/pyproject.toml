@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cyberops"
+version = "0.1.0"
+description = "CyberOps — authorised, evidence-led security assessment automation (passive recon, HTTP/TLS checks, structured reporting)"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Project licence TBD by owner" }
+dependencies = []
+
+[project.optional-dependencies]
+# Optional HTTP API layer only. The core (CLI, orchestration, tools, tests)
+# is stdlib-only and runs without these:  pip install -e ".[api]"
+api = ["fastapi>=0.110", "uvicorn>=0.29"]
+
+[project.scripts]
+cyberops = "cyberops.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools]
+include-package-data = true

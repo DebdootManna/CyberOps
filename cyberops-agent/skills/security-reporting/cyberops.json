@@ -1,0 +1,21 @@
+{
+  "capability": "security-reporting",
+  "contact_tier": 0,
+  "tool": "",
+  "permission": "allow",
+  "triggers": [
+    "report",
+    "summar",
+    "write up",
+    "write-up"
+  ],
+  "excludes": [],
+  "inputs": [
+    "evidence"
+  ],
+  "outputs": [
+    "report.json",
+    "report.markdown",
+    "report.html"
+  ]
+}

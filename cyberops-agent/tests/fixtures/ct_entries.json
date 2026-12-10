@@ -1,0 +1,15 @@
+{
+  "comment": "Certificate Transparency-shaped entries for parse_ct. 'ordinary' is ONE cert for four subdomains of the SAME registrable domain and must not be flagged shared. 'dash_candidate' carries a leading-dash name that must never reach a dig argv.",
+  "ordinary_single_domain_cert": [
+    {"id": 7, "name_value": "a.example.com\nm.example.com\nq.example.com\nz.example.com",
+     "not_before": "2024-01-01T00:00:00Z", "issuer_name": "Lab CA", "common_name": "a.example.com"}
+  ],
+  "bundled_cdn_cert": [
+    {"id": 8, "name_value": "h1.cdn-1.com\nh2.cdn-2.net\nh3.cdn-3.org\nh4.cdn-4.io\nh5.cdn-5.dev\nwww.example.com",
+     "not_before": "2024-01-01T00:00:00Z", "issuer_name": "Shared CA", "common_name": ""}
+  ],
+  "dash_candidate": [
+    {"id": 9, "name_value": "-v.example.com\nok.example.com",
+     "not_before": "2024-01-01T00:00:00Z", "issuer_name": "Lab CA", "common_name": ""}
+  ]
+}

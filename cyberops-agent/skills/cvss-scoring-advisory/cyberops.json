@@ -1,0 +1,21 @@
+{
+  "capability": "cvss-scoring-advisory",
+  "contact_tier": 0,
+  "tool": "",
+  "permission": "allow",
+  "triggers": [
+    "cvss",
+    "score this vulnerability"
+  ],
+  "excludes": [
+    "missing header",
+    "banner"
+  ],
+  "inputs": [
+    "vulnerability_description"
+  ],
+  "outputs": [
+    "cvss_vector",
+    "calculator_link"
+  ]
+}

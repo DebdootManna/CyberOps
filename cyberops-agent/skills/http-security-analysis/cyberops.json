@@ -1,0 +1,27 @@
+{
+  "capability": "http-security-analysis",
+  "contact_tier": 2,
+  "tool": "http-security-analysis",
+  "permission": "ask",
+  "triggers": [
+    "http",
+    "header",
+    "cookie",
+    "hsts",
+    "csp"
+  ],
+  "excludes": [
+    "crawl",
+    "brute-force",
+    "fuzz",
+    "port scan"
+  ],
+  "inputs": [
+    "target"
+  ],
+  "outputs": [
+    "evidence.record",
+    "findings",
+    "checks"
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "http_timeout_seconds": 10,
+  "dns_timeout_seconds": 5,
+  "http_max_redirects": 5,
+  "http_body_cap_bytes": 65536,
+  "tls_handshake_budget": 20,
+  "ct_max_names": 500,
+  "user_agent": "CyberOps/0.1.0 (+local-assessment; authorised-targets-only)",
+  "evidence_dir": "data/evidence",
+  "audit_log": "data/audit.jsonl",
+  "llm_provider": "mock",
+  "allow_private_lab_targets": false,
+  "skills_dir": "skills",
+  "evidence_retention_days": 0,
+  "redaction_terms": []
+}

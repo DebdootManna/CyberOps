@@ -1,0 +1,34 @@
+{
+  "capability": "passive-recon",
+  "contact_tier": 1,
+  "tool": "passive-recon",
+  "permission": "allow",
+  "triggers": [
+    "passive",
+    "recon",
+    "reconnaissance",
+    "domain",
+    "dns",
+    "registration",
+    "whois",
+    "subdomain",
+    "certificate transparency",
+    "footprint",
+    "profile"
+  ],
+  "excludes": [
+    "brute-force",
+    "wordlist",
+    "port scan",
+    "http headers",
+    "tls"
+  ],
+  "inputs": [
+    "target"
+  ],
+  "outputs": [
+    "evidence.record",
+    "findings",
+    "leads"
+  ]
+}

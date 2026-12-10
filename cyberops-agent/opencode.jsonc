@@ -1,0 +1,13 @@
+{
+  // Project-local OpenCode config for DEVELOPING CyberOps with OpenCode.
+  // This does NOT configure any model provider (OmniRoute untouched) and is
+  // NOT the CyberOps application runtime config — the app discovers ./skills
+  // itself (see docs/architecture/ARCHITECTURE.md §2.1).
+  "$schema": "https://opencode.ai/config.json",
+  "skills": ["./skills"],
+  "permissions": [
+    { "action": "skill", "resource": "*", "effect": "allow" },
+    { "action": "skill", "resource": "http-security-analysis", "effect": "ask" },
+    { "action": "skill", "resource": "tls-security-analysis", "effect": "ask" }
+  ]
+}

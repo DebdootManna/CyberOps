@@ -1,0 +1,26 @@
+{
+  "capability": "tls-security-analysis",
+  "contact_tier": 2,
+  "tool": "tls-security-analysis",
+  "permission": "ask",
+  "triggers": [
+    "tls",
+    "ssl",
+    "certificate",
+    "cert ",
+    "handshake"
+  ],
+  "excludes": [
+    "port scan",
+    "exploit",
+    "certificate transparency"
+  ],
+  "inputs": [
+    "target"
+  ],
+  "outputs": [
+    "evidence.record",
+    "findings",
+    "checks"
+  ]
+}
