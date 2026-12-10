@@ -1,0 +1,22 @@
+{
+  "format": "cyberops-skill-source-lock-v1",
+  "policy": "Guidance is authored in this repository. These pinned OWASP sources are reviewed references, not executable skills. Third-party scripts are never run.",
+  "sources": [
+    {
+      "repository": "https://github.com/OWASP/wstg",
+      "commit": "dd33419e10edb22b78d89325a6c2aad9f184e3a2",
+      "release": "v4.2",
+      "license": "CC-BY-SA-4.0",
+      "reviewed": "2026-12-10",
+      "used_by": ["website-recon", "api-security-review", "client-side-security-review", "session-security-review"]
+    },
+    {
+      "repository": "https://github.com/OWASP/CheatSheetSeries",
+      "commit": "d2c42cf6e5f92ff1dc0921d2e2f01eabd966e85d",
+      "release": "master at reviewed commit",
+      "license": "CC-BY-SA-4.0",
+      "reviewed": "2026-12-10",
+      "used_by": ["api-security-review", "client-side-security-review", "session-security-review"]
+    }
+  ]
+}

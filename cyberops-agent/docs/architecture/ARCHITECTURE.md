@@ -1,5 +1,10 @@
 # CyberOps — Architecture (Agent 1)
 
+> Historical v0.2.1 architecture. Its mock-first, deterministic workflow is
+> superseded by the current OmniRoute agent described in
+> [AGENT-RESET-IMPLEMENTATION.md](AGENT-RESET-IMPLEMENTATION.md). Retained for
+> design history; it is not the current runtime contract.
+
 Status: implemented v0.2.1 · 2026-12-10 (see v0.2.1 report)
 
 ## 1. Decision summary

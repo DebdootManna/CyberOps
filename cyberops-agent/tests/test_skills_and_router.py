@@ -13,15 +13,17 @@ class SkillRegistryTests(unittest.TestCase):
         self.registry = SkillRegistry(ROOT / "skills")
         self.skills = self.registry.discover()
 
-    def test_discovers_all_five_skills(self):
+    def test_discovers_all_nine_skills(self):
         ids = {s.id for s in self.skills}
         self.assertEqual(ids, {"passive-recon", "http-security-analysis",
                                "tls-security-analysis", "security-reporting",
-                               "cvss-scoring-advisory"})
+                               "cvss-scoring-advisory", "website-recon",
+                               "api-security-review", "client-side-security-review",
+                               "session-security-review"})
 
     def test_metadata_is_progressive_disclosure(self):
         meta = self.registry.list_metadata()
-        self.assertEqual(len(meta), 5)
+        self.assertEqual(len(meta), 9)
         for m in meta:
             self.assertIn("description", m)
             self.assertNotIn("body", m)
@@ -105,7 +107,7 @@ class RouterTests(unittest.TestCase):
 class ConfigTests(unittest.TestCase):
     def test_defaults_and_clamps(self):
         s = Settings.load(root=ROOT)
-        self.assertEqual(s.llm_provider, "mock")
+        self.assertEqual(s.llm_provider, "omniroute")
         self.assertLessEqual(s.tls_handshake_budget, 20)
         self.assertFalse(s.allow_private_lab_targets)
         self.assertEqual(s.omniroute_base_url, "http://127.0.0.1:20128/v1")

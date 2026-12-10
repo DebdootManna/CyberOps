@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "cyberops"
 version = "0.2.1"
-description = "CyberOps — authorised, evidence-led security assessment automation (passive recon, HTTP/TLS checks, structured reporting)"
+description = "CyberOps — bounded OmniRoute-driven, evidence-backed website security assessment agent"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "Project licence TBD by owner" }
@@ -17,7 +17,7 @@ dependencies = []
 api = ["fastapi>=0.110", "uvicorn>=0.29"]
 
 [project.scripts]
-cyberops = "cyberops.cli:main"
+cyberops = "cyberops.agent.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

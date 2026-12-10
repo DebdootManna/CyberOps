@@ -59,7 +59,6 @@ class Skill:
             "capability": self.manifest.capability, "contact_tier": self.manifest.contact_tier,
             "tool": self.manifest.tool, "permission": self.manifest.permission,
             "inputs": list(self.manifest.inputs), "outputs": list(self.manifest.outputs),
-            "path": str(self.path),
         }
 
     def load_body(self) -> str:
@@ -206,6 +205,34 @@ class SkillRegistry:
 
     def load_body(self, skill_id: str) -> str:
         return self.get(skill_id).load_body()
+
+    def read_resource(self, skill_id: str, relative_path: str, *, max_bytes: int = 1_000_000) -> str:
+        """Read one reviewed skill resource on demand without following escapes.
+
+        Scripts are returned as text only; callers must never execute them.
+        Symlinks resolving outside the selected skill directory are refused.
+        """
+        skill = self.get(skill_id)
+        if not isinstance(relative_path, str) or not relative_path or "\\" in relative_path:
+            raise SkillError("skill resource path must be a relative POSIX path")
+        from pathlib import PurePosixPath
+        rel = PurePosixPath(relative_path)
+        if rel.is_absolute() or any(part in ("", ".", "..") for part in rel.parts):
+            raise SkillError("skill resource path escapes its skill directory")
+        root = skill.path.parent.resolve()
+        candidate = (root / Path(*rel.parts)).resolve()
+        try:
+            candidate.relative_to(root)
+        except ValueError:
+            raise SkillError("skill resource resolves outside its skill directory") from None
+        if not candidate.is_file():
+            raise SkillError("skill resource is not a regular file")
+        try:
+            if candidate.stat().st_size > max_bytes:
+                raise SkillError("skill resource exceeds the 1 MB limit")
+            return candidate.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            raise SkillError("skill resource is not valid UTF-8 text") from None
 
     def warnings(self) -> list[str]:
         out = []

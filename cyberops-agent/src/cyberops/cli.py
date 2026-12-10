@@ -21,23 +21,19 @@ import sys
 from pathlib import Path
 
 from .config import Settings
-from .errors import CyberOpsError
+from .errors import CyberOpsError, ProviderError
 from .orchestration.engine import Orchestrator
-from .providers.mock import MockProvider
+from .providers.omniroute import OmniRouteProvider
 from .skills.registry import SkillRegistry
 
 
 def build_orchestrator(settings: Settings) -> Orchestrator:
     registry = SkillRegistry(settings.skills_path())
     registry.discover()
-    provider = MockProvider()
-    if settings.llm_provider == "omniroute":
-        from .providers.omniroute import OmniRouteProvider
-        try:
-            provider = OmniRouteProvider(settings)  # type: ignore[assignment]
-        except CyberOpsError as exc:
-            print(f"warning: OmniRoute provider unavailable ({exc}); using mock", file=sys.stderr)
-    return Orchestrator(settings, registry, provider=provider, source="cli")  # type: ignore[arg-type]
+    if settings.llm_provider != "omniroute":
+        raise ProviderError("MockProvider is available only to automated tests; actual assessments require OmniRoute")
+    provider = OmniRouteProvider(settings)
+    return Orchestrator(settings, registry, provider=provider, source="cli")
 
 
 def _load_settings(args) -> Settings:

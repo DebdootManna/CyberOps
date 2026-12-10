@@ -207,7 +207,8 @@ def http_catalogue(status: int, headers: list[tuple[str, str]]) -> tuple[list[di
 
 
 def tls_catalogue(cert: dict, validation_error: str | None, negotiated: dict,
-                  floor_results: dict[str, bool], days_until_expiry: int | None) -> tuple[list[dict], list[Finding]]:
+                  floor_results: dict[str, bool | None],
+                  days_until_expiry: int | None) -> tuple[list[dict], list[Finding]]:
     checks: list[dict] = []
     findings: list[Finding] = []
     add = checks.append

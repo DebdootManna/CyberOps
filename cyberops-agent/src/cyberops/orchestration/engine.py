@@ -20,7 +20,7 @@ import sys as _sys
 from .. import __version__
 from ..audit import AuditLog
 from ..config import Settings
-from ..errors import AuthorisationError, ToolError, ValidationError
+from ..errors import AuthorisationError, ProviderError, ToolError, ValidationError
 from ..evidence.store import EvidenceStore
 from ..models import Approval, Authorisation, EvidenceRecord, utcnow_iso
 from ..providers.base import LLMProvider
@@ -185,6 +185,38 @@ class Orchestrator:
 
         if plan.capabilities == ["security-reporting"]:
             return self._report_only(plan, outcome)
+
+        # Refuse the old fixed-workflow execution path unless OmniRoute has
+        # authenticated successfully and the selected model proved tool calls.
+        # Check every planned skill's approval first so no gateway request or
+        # target contact happens on a locally refused plan.
+        for capability in plan.capabilities:
+            skill = self.registry.by_capability(capability)
+            if skill and skill.manifest.permission == "deny":
+                outcome.refused = True
+                outcome.error = f"skill {skill.id!r} has permission=deny and will not run"
+                self._audit("skill_denied", capability=capability, target=plan.hostname)
+                return self._done(outcome)
+            if skill and skill.manifest.permission == "ask" and not approved:
+                outcome.refused = True
+                outcome.error = (f"approval required for {capability!r} (permission=ask); "
+                                 "no contact was made")
+                self._audit("approval_refused", capability=capability, target=plan.hostname,
+                            attester=attester.strip())
+                return self._done(outcome)
+            if skill and skill.manifest.contact_tier >= 3:
+                outcome.refused = True
+                outcome.error = f"capability {capability!r} is Tier 3; phase 1 refuses Tier 3"
+                self._audit("tier_refused", capability=capability, target=plan.hostname)
+                return self._done(outcome)
+        if self.provider is not None and getattr(self.provider, "name", "") == "omniroute":
+            try:
+                self.provider.connect_and_verify()
+            except ProviderError as exc:
+                outcome.error = sanitize_text(exc, 300)
+                self._audit("provider_unavailable", target=plan.hostname,
+                            reason=outcome.error)
+                return self._done(outcome)
 
         authorisation = Authorisation(target_as_supplied=plan.target_as_supplied,
                                       attester=attester.strip())

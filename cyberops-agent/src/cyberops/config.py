@@ -24,7 +24,7 @@ class Settings:
     user_agent: str = "CyberOps/0.2.1 (+local-assessment; authorised-targets-only)"
     evidence_dir: str = "data/evidence"
     audit_log: str = "data/audit.jsonl"
-    llm_provider: str = "mock"  # mock | omniroute (future, off by default)
+    llm_provider: str = "omniroute"  # mandatory for actual assessments; mocks are test-only
     omniroute_base_url: str = "http://127.0.0.1:20128/v1"
     llm_model: str = ""
     llm_api_key: str = ""  # env-only; never from config files
@@ -65,6 +65,9 @@ class Settings:
             "CYBEROPS_LLM_API_KEY": ("llm_api_key", str),
             "CYBEROPS_SKILLS_DIR": ("skills_dir", str),
             "CYBEROPS_EVIDENCE_RETENTION_DAYS": ("evidence_retention_days", int),
+            "OMNIROUTE_BASE_URL": ("omniroute_base_url", str),
+            "OMNIROUTE_MODEL": ("llm_model", str),
+            "OMNIROUTE_API_KEY": ("llm_api_key", str),
         }
         if "CYBEROPS_REDACTION_TERMS" in os.environ:
             s.redaction_terms = [t.strip() for t in os.environ["CYBEROPS_REDACTION_TERMS"].split(",") if t.strip()]

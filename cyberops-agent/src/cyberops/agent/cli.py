@@ -1,0 +1,203 @@
+"""Interactive entry point for the bounded OmniRoute website assessment agent."""
+
+from __future__ import annotations
+
+import argparse
+import ipaddress
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from ..config import Settings
+from ..errors import CyberOpsError, ProviderError, ValidationError
+from ..launcher.config import LauncherConfig
+from ..launcher.lifecycle import LifecycleController, LifecycleError
+from ..models import ATTESTATION_STATEMENT
+from ..providers.omniroute import OmniRouteProvider
+from ..skills.registry import SkillRegistry
+from .core import AssessmentAgent
+from .webtools import AgentBudget
+
+
+APP_ROOT = Path(__file__).resolve().parents[3]
+PROJECT_ROOT = APP_ROOT.parent
+
+
+def ensure_omniroute(progress=print) -> None:
+    """Use the existing Compose deployment; never replace unhealthy containers."""
+    config = LauncherConfig.load(PROJECT_ROOT)
+    controller = LifecycleController(config, "cyberops-agent", "", record_state=False)
+    docker = controller.docker_status()
+    progress(f"Docker Engine: {'ready' if docker['running'] else 'not ready'} ({docker['detail']}).")
+    if not docker["running"]:
+        raise ProviderError("Docker Engine must be running before CyberOps can use its OmniRoute deployment")
+    status = controller.compose_status()
+    if status.get("healthy"):
+        progress("Existing OmniRoute Compose service is healthy; leaving its containers unchanged.")
+        return
+    if status.get("containers_present"):
+        raise ProviderError("OmniRoute containers exist but the health endpoint is unavailable; left unchanged")
+    if not shutil.which("docker"):
+        raise ProviderError("Docker CLI is unavailable; cannot start the OmniRoute Compose deployment")
+    progress("Starting the existing OmniRoute Compose deployment.")
+    try:
+        controller._validate_compose()
+        result = controller._compose("up", "-d", timeout=120)
+    except (LifecycleError, OSError, subprocess.TimeoutExpired):
+        raise ProviderError("OmniRoute Compose startup could not be completed safely") from None
+    if result.returncode:
+        raise ProviderError("OmniRoute Compose startup failed; inspect Docker Compose status")
+    deadline = time.monotonic() + config.startup_timeout_seconds
+    while time.monotonic() < deadline:
+        health = controller.omniroute_health()
+        if health["available"]:
+            progress("OmniRoute health check passed.")
+            return
+        time.sleep(1)
+    raise ProviderError("OmniRoute did not become healthy before the startup timeout")
+
+
+def _mode_budget(mode: str, args) -> AgentBudget:
+    presets = {
+        "quick": dict(max_iterations=7, max_http_requests=20, max_crawl_depth=1, max_pages=8,
+                      max_duration_seconds=90),
+        "standard": dict(max_iterations=12, max_http_requests=50, max_crawl_depth=3, max_pages=25,
+                         max_duration_seconds=180),
+        "comprehensive": dict(max_iterations=20, max_http_requests=100, max_crawl_depth=4, max_pages=50,
+                              max_duration_seconds=300),
+    }
+    values = presets[mode]
+    for field, arg_name in (("max_iterations", "max_iterations"), ("max_http_requests", "max_requests"),
+                            ("max_crawl_depth", "max_depth"), ("max_pages", "max_pages"),
+                            ("request_timeout_seconds", "timeout"), ("max_response_bytes", "max_response_bytes"),
+                            ("max_duration_seconds", "max_duration")):
+        value = getattr(args, arg_name, None)
+        if value is not None:
+            values[field] = value
+    return AgentBudget(**values).clamp()
+
+
+def _interactive(args) -> tuple[str, list[str], str, str, bool]:
+    target_url = args.target or input("Target URL (HTTP or HTTPS): ").strip()
+    if not target_url:
+        raise ValidationError("target URL is required")
+    try:
+        host = urlsplit(target_url).hostname or ""
+    except ValueError:
+        host = ""
+    if not host:
+        raise ValidationError("target URL must include a hostname")
+    scope_text = args.scope
+    if scope_text is None:
+        scope_text = input("Exact authorized host scope (comma separated; no wildcards): ").strip()
+    scope = [part.strip() for part in scope_text.split(",") if part.strip()]
+    if not scope:
+        raise ValidationError("provide the exact authorized host scope explicitly")
+    mode = args.mode
+    if mode is None:
+        mode = input("Assessment mode [quick/standard/comprehensive] (standard): ").strip().lower() or "standard"
+    if mode not in ("quick", "standard", "comprehensive"):
+        raise ValidationError("mode must be quick, standard, or comprehensive")
+    if args.attest:
+        attester = args.attester or input("Attester name: ").strip()
+        attested = bool(attester)
+    else:
+        print(f"Authorization statement: {ATTESTATION_STATEMENT}")
+        answer = input("Type YES if this scope is yours or you have written authorization: ").strip()
+        attested = answer == "YES"
+        attester = args.attester or input("Attester name: ").strip() if attested else ""
+    if not attested or not attester:
+        raise ValidationError("explicit authorization and a named attester are required")
+    private = bool(args.allow_private_lab)
+    try:
+        literal = ipaddress.ip_address(host)
+        private = private or literal.is_loopback
+    except ValueError:
+        private = private or host.lower() == "localhost"
+    if private and not args.allow_private_lab:
+        answer = input("Allow this loopback-only local lab target? Type YES: ").strip()
+        private = answer == "YES"
+    return target_url, scope, mode, attester, private
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="cyberops", description="Run the bounded OmniRoute web assessment agent.")
+    parser.add_argument("--target", help="target URL (interactive prompt if omitted)")
+    parser.add_argument("--scope", help="exact authorized host names, comma separated")
+    parser.add_argument("--mode", choices=("quick", "standard", "comprehensive"))
+    parser.add_argument("--attest", action="store_true", help="confirm authorization explicitly on the command line")
+    parser.add_argument("--attester", default="", help="name recorded with the authorization attestation")
+    parser.add_argument("--allow-private-lab", action="store_true",
+                        help="permit loopback targets only; intended for the included local lab")
+    parser.add_argument("--lab", action="store_true", help="start the intentionally weak loopback demo and assess it")
+    parser.add_argument("--max-iterations", type=int)
+    parser.add_argument("--max-requests", type=int)
+    parser.add_argument("--max-depth", type=int)
+    parser.add_argument("--max-pages", type=int)
+    parser.add_argument("--timeout", type=float)
+    parser.add_argument("--max-response-bytes", type=int)
+    parser.add_argument("--max-duration", type=int)
+    args = parser.parse_args(argv)
+    try:
+        if args.lab:
+            if any((args.target, args.scope, args.attest, args.attester, args.allow_private_lab)):
+                raise ValidationError("--lab supplies its own loopback-only target and authorization")
+            from .lab import LabServer
+            settings = Settings.load(root=APP_ROOT)
+            provider = OmniRouteProvider(settings)
+            budget = _mode_budget(args.mode or "standard", args)
+            ensure_omniroute()
+            models = provider.connect_and_verify()
+            print(f"OmniRoute authenticated; selected model {provider.model} passed tool-call verification "
+                  f"({len(models)} models advertised).")
+            registry = SkillRegistry(settings.skills_path())
+            registry.discover()
+            with LabServer() as lab:
+                print("Running the included vulnerable site on loopback only.")
+                budget.started_monotonic = time.monotonic()
+                agent = AssessmentAgent(settings, registry, provider,
+                                        budget=budget,
+                                        provider_verified=True)
+                report = agent.run(lab.url, ["127.0.0.1"], mode=args.mode or "standard",
+                                   attester="CyberOps included loopback lab",
+                                   attested=True, allow_private_lab=True)
+                print(f"Lab POST requests observed: {lab.post_requests}")
+        else:
+            target_url, scope, mode, attester, private = _interactive(args)
+            settings = Settings.load(root=APP_ROOT)
+            provider = OmniRouteProvider(settings)
+            budget = _mode_budget(mode, args)
+            ensure_omniroute()
+            models = provider.connect_and_verify()
+            print(f"OmniRoute authenticated; selected model {provider.model} passed tool-call verification "
+                  f"({len(models)} models advertised).")
+            registry = SkillRegistry(settings.skills_path())
+            registry.discover()
+            agent = AssessmentAgent(settings, registry, provider,
+                                    budget=budget, provider_verified=True)
+            budget.started_monotonic = time.monotonic()
+            report = agent.run(target_url, scope, mode=mode, attester=attester,
+                               attested=True, allow_private_lab=private)
+        print(f"Findings: {report['executive_summary']['findings_total']}; "
+              f"pages: {report['coverage']['pages_fetched']}; "
+              f"HTTP requests: {report['coverage']['http_requests_used']}; "
+              f"model iterations: {report['coverage']['agent_iterations']}")
+        print("Reports:")
+        for kind, path in report["report_paths"].items():
+            print(f"  {kind}: {path}")
+        return 0
+    except (CyberOpsError, LifecycleError, OSError, RuntimeError, EOFError) as exc:
+        print(f"CyberOps could not start the assessment: {sanitize(str(exc))}", file=sys.stderr)
+        return 1
+
+
+def sanitize(value: object) -> str:
+    from ..sanitize import sanitize_text
+    return sanitize_text(value, 512)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

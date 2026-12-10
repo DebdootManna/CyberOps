@@ -9,7 +9,7 @@ from cyberops.tools.catalogues import http_catalogue, tls_catalogue
 from cyberops.tools.executor import ToolExecutor
 from cyberops.tools.http_security import HttpSecurityTool
 from cyberops.tools.passive_recon import PassiveReconTool, parse_ct, parse_rdap
-from cyberops.tools.tls_analysis import TlsAnalysisTool, decode_cert_dict, parse_cert_der
+from cyberops.tools.tls_analysis import TlsAnalysisTool, TlsProbeFailure, decode_cert_dict, parse_cert_der
 from cyberops.validation.target import parse_target
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -160,8 +160,8 @@ class TlsTests(unittest.TestCase):
         def probe(ip, host, port, min_v, max_v, verify, timeout):
             probed["n"] += 1
             if min_v == "TLSv1" and max_v == "TLSv1":
-                from cyberops.errors import ToolError
-                raise ToolError("handshake failed: alert")
+                raise TlsProbeFailure("handshake failed: alert protocol version",
+                                       kind="protocol_refused")
             return {"version": max_v or "TLSv1.3", "cipher": "TLS_AES_256_GCM_SHA384",
                     "alpn": "h2", "cert_der_sha256": "abc", "cert": cert}
 
@@ -170,6 +170,28 @@ class TlsTests(unittest.TestCase):
         self.assertLessEqual(out["result"]["handshakes_used"], 20)
         self.assertEqual(out["result"]["handshakes_used"], probed["n"])
         self.assertFalse(out["result"]["version_floor"]["TLS 1.0"])
+
+    def test_inconclusive_tls_handshakes_are_not_reported_as_refusal_or_validation_failure(self):
+        cert = {"subject": "CN=example.com", "issuer": "CN=Test CA",
+                "san": [["DNS", "example.com"]], "not_before": "Jan  1 00:00:00 2026 GMT",
+                "not_after": "Jan  1 00:00:00 2099 GMT",
+                "signature_algorithm": "sha256WithRSAEncryption",
+                "key": {"type": "RSA", "bits": 2048}}
+
+        def probe(ip, host, port, min_v, max_v, verify, timeout):
+            if verify or min_v == "TLSv1":
+                from cyberops.errors import ToolError
+                raise ToolError("handshake failed: timed out")
+            return {"version": max_v or "TLSv1.3", "cipher": "TLS_AES_256_GCM_SHA384",
+                    "alpn": "h2", "cert_der_sha256": "abc", "cert": cert}
+
+        out = TlsAnalysisTool(settings(), probe=probe).run(parse_target("example.com"), [PUBLIC])
+        self.assertIsNone(out["result"]["version_floor"]["TLS 1.0"])
+        self.assertFalse([finding for finding in out["findings"]
+                          if finding.check == "cert_validation"])
+        check_status = {check["check"]: check["status"] for check in out["result"]["checks"]}
+        self.assertEqual(check_status["cert_validation"], "not_checked")
+        self.assertEqual(check_status["tls_version_floor"], "not_checked")
 
 
 class PassiveReconParseTests(unittest.TestCase):

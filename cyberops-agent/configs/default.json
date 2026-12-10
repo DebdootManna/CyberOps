@@ -8,7 +8,7 @@
   "user_agent": "CyberOps/0.2.1 (+local-assessment; authorised-targets-only)",
   "evidence_dir": "data/evidence",
   "audit_log": "data/audit.jsonl",
-  "llm_provider": "mock",
+  "llm_provider": "omniroute",
   "allow_private_lab_targets": false,
   "skills_dir": "skills",
   "evidence_retention_days": 0,

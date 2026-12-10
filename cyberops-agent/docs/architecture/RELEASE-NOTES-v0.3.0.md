@@ -1,5 +1,8 @@
 # CyberOps v0.3.0 — productization preview
 
+> Historical release notes. This preview is superseded by the current agent
+> workflow described in [AGENT-RESET-IMPLEMENTATION.md](AGENT-RESET-IMPLEMENTATION.md).
+
 ## Added
 
 - Root `run.py` lifecycle commands for start, stop, restart, status, doctor,

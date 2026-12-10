@@ -1,0 +1,10 @@
+{
+  "capability": "website-recon",
+  "contact_tier": 0,
+  "tool": "",
+  "permission": "allow",
+  "triggers": ["pages", "routes", "crawl", "robots", "sitemap"],
+  "excludes": ["brute-force", "submit-form", "cross-origin"],
+  "inputs": ["observation"],
+  "outputs": ["coverage", "attack-surface"]
+}

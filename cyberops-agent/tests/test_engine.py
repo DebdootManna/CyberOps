@@ -112,6 +112,7 @@ class ProviderTests(unittest.TestCase):
     def test_omniroute_shape_with_fake_opener(self):
         settings = Settings.load(root=ROOT)
         settings.llm_model = "test-model"
+        settings.llm_api_key = "test-only-key"
         captured = {}
 
         class FakeResp:

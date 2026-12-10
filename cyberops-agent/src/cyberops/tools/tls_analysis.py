@@ -43,6 +43,14 @@ _OID_NAMES = {
 _CURVES = {"1.2.840.10045.3.1.7": 256, "1.3.132.0.34": 384, "1.3.132.0.35": 521}
 
 
+class TlsProbeFailure(ToolError):
+    """A TLS probe failure with an explicit, conservative classification."""
+
+    def __init__(self, message: str, *, kind: str):
+        super().__init__(message)
+        self.kind = kind
+
+
 # -- minimal DER reader -------------------------------------------------------
 def _read_tlv(data: bytes, pos: int) -> tuple[int, bytes, int]:
     tag = data[pos]
@@ -160,18 +168,19 @@ def decode_cert_dict(der: bytes) -> dict:
 
 def default_probe(ip: str, hostname: str, port: int, min_version: str | None,
                   max_version: str | None, verify: bool, timeout: float) -> dict:
-    ctx = ssl.create_default_context() if verify else ssl._create_unverified_context()
-    if min_version:
-        ctx.minimum_version = _VERSIONS[min_version]
-    if max_version:
-        ctx.maximum_version = _VERSIONS[max_version]
-    if min_version in ("TLSv1.1", "TLSv1"):
-        try:
-            ctx.set_ciphers("DEFAULT@SECLEVEL=1")
-        except ssl.SSLError:
-            pass
-    raw = socket.create_connection((ip, port), timeout=timeout)
+    raw = None
     try:
+        ctx = ssl.create_default_context() if verify else ssl._create_unverified_context()
+        if min_version:
+            ctx.minimum_version = _VERSIONS[min_version]
+        if max_version:
+            ctx.maximum_version = _VERSIONS[max_version]
+        if min_version in ("TLSv1.1", "TLSv1"):
+            try:
+                ctx.set_ciphers("DEFAULT@SECLEVEL=1")
+            except ssl.SSLError:
+                pass
+        raw = socket.create_connection((ip, port), timeout=timeout)
         raw.settimeout(timeout)
         with ctx.wrap_socket(raw, server_hostname=hostname) as sock:
             cert = sock.getpeercert(binary_form=True)
@@ -192,9 +201,24 @@ def default_probe(ip: str, hostname: str, port: int, min_version: str | None,
                 },
             }
     except ssl.SSLCertVerificationError as exc:
-        raise ToolError(f"certificate verification failed: {exc.verify_message or exc}") from exc
-    except (ssl.SSLError, socket.timeout, OSError) as exc:
-        raise ToolError(f"handshake failed: {sanitize_text(exc, 256)}") from exc
+        raise TlsProbeFailure(
+            f"certificate verification failed: {exc.verify_message or exc}",
+            kind="certificate_validation",
+        ) from exc
+    except ssl.SSLError as exc:
+        message = sanitize_text(exc, 256)
+        lower = message.lower().replace("_", " ")
+        kind = "protocol_refused" if "alert protocol version" in lower else "inconclusive"
+        raise TlsProbeFailure(f"handshake failed: {message}", kind=kind) from exc
+    except (socket.timeout, OSError) as exc:
+        raise TlsProbeFailure(f"handshake failed: {sanitize_text(exc, 256)}",
+                              kind="inconclusive") from exc
+    finally:
+        if raw is not None:
+            try:
+                raw.close()
+            except OSError:
+                pass
 
 
 class TlsAnalysisTool:
@@ -213,16 +237,20 @@ class TlsAnalysisTool:
         ip = resolved[0]
         timeout = float(s.http_timeout_seconds)
         errors: list[str] = []
+        last_probe_failure: str | None = None
 
         def do_probe(min_v=None, max_v=None, verify=False):
-            nonlocal used
+            nonlocal used, last_probe_failure
+            last_probe_failure = None
             if used >= budget:
+                last_probe_failure = "budget"
                 return None
             used += 1
             try:
                 return self.probe(ip, target.hostname, target.port, min_v, max_v, verify, timeout)
             except ToolError as exc:
                 errors.append(sanitize_text(exc, 256))
+                last_probe_failure = getattr(exc, "kind", "inconclusive")
                 return None
 
         main = do_probe()  # unverified: extract presented cert
@@ -262,13 +290,14 @@ class TlsAnalysisTool:
         else:
             verified = do_probe(verify=True)
             if verified is None:
-                matching = [e for e in errors if "certificate verification failed" in e.lower()]
-                validation_error = (matching[-1].replace("certificate verification failed: ", "")
-                                    if matching else "verification handshake failed")
-                if "hostname" in validation_error.lower() or "mismatch" in validation_error.lower():
-                    validation_error = f"hostname mismatch: {validation_error}"
-                elif "expired" in validation_error.lower():
-                    validation_error = f"expired: {validation_error}"
+                if last_probe_failure == "certificate_validation":
+                    validation_error = errors[-1].replace("certificate verification failed: ", "")
+                    if "hostname" in validation_error.lower() or "mismatch" in validation_error.lower():
+                        validation_error = f"hostname mismatch: {validation_error}"
+                    elif "expired" in validation_error.lower():
+                        validation_error = f"expired: {validation_error}"
+                else:
+                    validation_mode = "not-checked (system-roots verification handshake inconclusive)"
 
         san_match = _name_in_san(target.hostname, [tuple(x) for x in cert.get("san", [])])
         if not san_match and validation_mode == "system-roots" and not validation_error:
@@ -277,9 +306,12 @@ class TlsAnalysisTool:
         floor: dict[str, bool | None] = {}
         for version in ("TLSv1.3", "TLSv1.2", "TLSv1.1", "TLSv1"):
             result = do_probe(min_v=version, max_v=version)
-            floor[version] = None if result is None else True
-            if result is None and used < budget:
-                floor[version] = False  # probe attempted and refused
+            if result is not None:
+                floor[version] = True
+            elif last_probe_failure == "protocol_refused":
+                floor[version] = False
+            else:
+                floor[version] = None
 
         not_after = _parse_cert_time(str(cert.get("not_after", "")))
         days = (not_after - datetime.now(timezone.utc)).days if not_after else None

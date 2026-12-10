@@ -1,0 +1,10 @@
+{
+  "capability": "api-security-review",
+  "contact_tier": 0,
+  "tool": "",
+  "permission": "allow",
+  "triggers": ["openapi", "swagger", "api endpoint", "api route"],
+  "excludes": ["auth bypass", "write request", "exploit"],
+  "inputs": ["observation"],
+  "outputs": ["api-surface", "review-limits"]
+}

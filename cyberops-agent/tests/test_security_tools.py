@@ -1,8 +1,8 @@
 """v0.2 security tests — tools: passive recon, HTTP/TLS transports, executor.
 
 Offline only: injected DNS/RDAP/CT/fetch/probe functions and fake sockets.
-V-xx ids match docs/security/V02SECURITYAUDIT.md; expectedFailure markers
-must be removed (test kept) when Agent 1 fixes the underlying defect.
+V-xx ids match docs/security/V02SECURITYAUDIT.md. Historical expected-failure
+markers were removed after their fixes; current regressions are ordinary tests.
 """
 
 import json

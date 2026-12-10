@@ -1,0 +1,10 @@
+{
+  "capability": "client-side-security-review",
+  "contact_tier": 0,
+  "tool": "",
+  "permission": "allow",
+  "triggers": ["javascript", "client-side", "script", "spa"],
+  "excludes": ["execute-script", "browser-automation", "credential"],
+  "inputs": ["observation"],
+  "outputs": ["client-route-leads", "review-limits"]
+}

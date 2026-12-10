@@ -1,0 +1,10 @@
+{
+  "capability": "session-security-review",
+  "contact_tier": 0,
+  "tool": "",
+  "permission": "allow",
+  "triggers": ["cookie", "session", "login", "authentication"],
+  "excludes": ["login-attempt", "credential-replay", "brute-force"],
+  "inputs": ["observation"],
+  "outputs": ["cookie-review", "review-limits"]
+}
