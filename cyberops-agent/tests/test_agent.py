@@ -290,6 +290,44 @@ class OmniRouteReadinessTests(unittest.TestCase):
                             for item in requests))
         self.assertEqual(provider.provider_info["selected_model_metadata"]["id"], "chosen-model")
 
+    def test_omniroute_401_rejected_credentials(self):
+        import urllib.error
+        from cyberops.errors import ProviderError
+
+        settings = Settings(llm_model="chosen-model", llm_api_key="test-only-key")
+
+        def opener(_request, timeout):
+            raise urllib.error.HTTPError(
+                "http://127.0.0.1:20128/v1/models", 401, "Unauthorized", {}, None
+            )
+
+        provider = OmniRouteProvider(settings, opener=opener)
+        with self.assertRaises(ProviderError) as ctx:
+            provider.list_models()
+        msg = str(ctx.exception)
+        self.assertIn("401", msg)
+        self.assertIn("credentials", msg.lower())
+        self.assertNotIn("test-only-key", msg)
+
+    def test_omniroute_403_access_denied_tier_or_permissions(self):
+        import urllib.error
+        from cyberops.errors import ProviderError
+
+        settings = Settings(llm_model="chosen-model", llm_api_key="test-only-key")
+
+        def opener(_request, timeout):
+            raise urllib.error.HTTPError(
+                "http://127.0.0.1:20128/v1/chat/completions", 403, "Forbidden", {}, None
+            )
+
+        provider = OmniRouteProvider(settings, opener=opener)
+        with self.assertRaises(ProviderError) as ctx:
+            provider.chat([{"role": "user", "content": "hi"}])
+        msg = str(ctx.exception)
+        self.assertIn("403", msg)
+        self.assertIn("subscription-tier", msg.lower())
+        self.assertNotIn("test-only-key", msg)
+
 
 if __name__ == "__main__":
     unittest.main()

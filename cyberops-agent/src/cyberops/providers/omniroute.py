@@ -71,8 +71,10 @@ class OmniRouteProvider:
                 except (UnicodeDecodeError, json.JSONDecodeError):
                     raise ProviderError("OmniRoute returned invalid JSON") from None
         except urllib.error.HTTPError as exc:
-            if exc.code == 401 or exc.code == 403:
-                reason = "authentication rejected the configured API key"
+            if exc.code == 401:
+                reason = "HTTP 401: authentication rejected the configured API key (invalid or rejected API credentials)"
+            elif exc.code == 403:
+                reason = "HTTP 403: access denied by OmniRoute (check model subscription-tier or permission restrictions)"
             elif exc.code == 404:
                 reason = "requested OmniRoute endpoint or model was not found"
             elif exc.code == 429:
