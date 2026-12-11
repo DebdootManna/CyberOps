@@ -104,6 +104,10 @@ class AssessmentAgent:
         self._aggregate_run_id = ""
         self._started = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         self._assessment_id = datetime.now(timezone.utc).strftime("assessment-%Y%m%dT%H%M%SZ-") + secrets.token_hex(4)
+        # P1 (transient provider retry): exactly one retry, short bounded
+        # backoff, only for ProviderError(transient=True), only while the
+        # assessment deadline still leaves room. Tests may set this to 0.
+        self._provider_retry_backoff = 1.0
 
     def _emit(self, text: str) -> None:
         self.progress(sanitize_text(text, 512))
@@ -305,15 +309,41 @@ class AssessmentAgent:
                 break
             self._iterations_used += 1
             self._emit(f"Planning next assessment action ({self._iterations_used}/{self.budget.max_iterations}).")
-            try:
-                message = self.provider.chat(messages, tools=schemas, tool_choice="auto",
-                                             timeout=min(90.0, remaining))
-            except ProviderError as exc:
-                self._provider_error = sanitize_text(exc, 300)
-                self._obs("omniroute_chat", self.tools.target.url,
-                          {"error": self._provider_error, "provider": self.provider.name,
-                           "model": self.provider.model})
-                self._emit(f"OmniRoute inference stopped: {self._provider_error}. Saving partial evidence.")
+            message = None
+            retried = False
+            while True:
+                remaining = self.budget.max_duration_seconds - (
+                    time.monotonic() - self.budget.started_monotonic)
+                if remaining <= 0:
+                    self._emit("Assessment duration budget exhausted; stopping the model loop.")
+                    break
+                try:
+                    message = self.provider.chat(messages, tools=schemas, tool_choice="auto",
+                                                 timeout=min(90.0, remaining))
+                    break
+                except ProviderError as exc:
+                    transient = bool(getattr(exc, "transient", False))
+                    if transient and not retried:
+                        retried = True
+                        remaining_after = self.budget.max_duration_seconds - (
+                            time.monotonic() - self.budget.started_monotonic)
+                        backoff = min(self._provider_retry_backoff, max(0.0, remaining_after))
+                        if remaining_after > backoff:
+                            self._emit("OmniRoute transient timeout/connectivity failure; "
+                                       f"retrying once after {backoff:.1f}s with the same conversation.")
+                            if backoff > 0:
+                                time.sleep(backoff)
+                            continue
+                    self._provider_error = sanitize_text(exc, 300)
+                    self._obs("omniroute_chat", self.tools.target.url,
+                              {"error": self._provider_error, "provider": self.provider.name,
+                               "model": self.provider.model,
+                               "transient": transient,
+                               "status": getattr(exc, "status", None),
+                               "retry_attempted": retried})
+                    self._emit(f"OmniRoute inference stopped: {self._provider_error}. Saving partial evidence.")
+                    break
+            if message is None:
                 break
             calls = message.get("tool_calls")
             if not isinstance(calls, list) or not calls:
@@ -321,7 +351,14 @@ class AssessmentAgent:
                 break
             # Preserve the OpenAI-compatible assistant tool-call envelope.
             messages.append({"role": "assistant", "content": message.get("content"), "tool_calls": calls})
-            for call_index, call in enumerate(calls):
+            # P2: multiple independent activate_skill calls may execute in one
+            # turn (each gets its own tool-result keyed by call ID); every
+            # other tool remains one-assessment-action-per-turn. P1: an
+            # action signature is registered only AFTER a successful
+            # dispatch, so a failed prerequisite (e.g. missing skill) never
+            # permanently consumes the signature needed for a legit retry.
+            assessment_action_done = False
+            for call in calls:
                 if not isinstance(call, dict):
                     call = {}
                 call_id = str(call.get("id", ""))[:128]
@@ -335,16 +372,17 @@ class AssessmentAgent:
                 except (ValueError, TypeError):
                     result = self._tool_error(name or "invalid_call", "tool arguments were not a valid JSON object")
                 else:
-                    if call_index > 0:
+                    is_activation = name == "activate_skill"
+                    if not is_activation and assessment_action_done:
                         result = self._tool_error(name or "unexecuted_call",
                                                   "only one tool action is executed per model turn; reconsider after the new result")
                     else:
                         signature_args = {k: v for k, v in args.items() if k != "reason"}
                         signature = json.dumps([name, signature_args], sort_keys=True, separators=(",", ":"))
-                        if name != "activate_skill" and signature in signatures:
+                        if not is_activation and signature in signatures:
                             result = self._tool_error(name, "duplicate action refused; use new evidence or select a different check")
+                            assessment_action_done = True
                         else:
-                            signatures.add(signature)
                             if self.audit is not None and not self.audit.record(
                                     "agent_tool_started", assessment_id=self._assessment_id,
                                     tool=name, reason=sanitize_text(args.get("reason", ""), 200)):
@@ -352,11 +390,16 @@ class AssessmentAgent:
                                 result = self._tool_error(name, "audit log is unavailable; refusing tool execution")
                             else:
                                 result = self._dispatch(name, args, {})
+                                succeeded = not (isinstance(result, dict) and result.get("ok") is False)
+                                if succeeded and not is_activation:
+                                    signatures.add(signature)
                                 if self.audit is not None and not self.audit.record(
                                         "agent_tool_finished", assessment_id=self._assessment_id,
-                                        tool=name, success=not (isinstance(result, dict) and result.get("ok") is False)):
+                                        tool=name, success=succeeded):
                                     self._audit_failed = True
                                     result = {**result, "audit_error": "tool ran but completion could not be audit-logged"}
+                        if not is_activation:
+                            assessment_action_done = True
                 messages.append({"role": "tool", "tool_call_id": call_id,
                                  "name": name or "invalid_call",
                                  "content": self._model_tool_content(result)})

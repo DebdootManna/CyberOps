@@ -83,9 +83,12 @@ class OmniRouteProvider:
                 reason = "OmniRoute provider is temporarily unavailable"
             else:
                 reason = f"OmniRoute returned HTTP {exc.code}"
-            raise ProviderError(reason) from None
+            # HTTP status failures are permanent for retry purposes (incl.
+            # 401/402/403/429 and 5xx): only transport timeout/connectivity
+            # failures below are marked transient.
+            raise ProviderError(reason, status=exc.code) from None
         except (TimeoutError, urllib.error.URLError, OSError):
-            raise ProviderError("OmniRoute request failed or timed out") from None
+            raise ProviderError("OmniRoute request failed or timed out", transient=True) from None
         except ProviderError:
             raise
         except Exception as exc:

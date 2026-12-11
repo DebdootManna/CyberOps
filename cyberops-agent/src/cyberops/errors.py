@@ -22,7 +22,19 @@ class SkillError(CyberOpsError):
 
 
 class ProviderError(CyberOpsError):
-    """LLM provider unavailable/misconfigured; deterministic path still applies."""
+    """LLM provider unavailable/misconfigured; deterministic path still applies.
+
+    ``transient`` marks clearly retryable timeout/connectivity failures
+    (the agent loop retries those exactly once); ``status`` carries the
+    HTTP status when the provider returned one. Permanent failures
+    (401/402/403/404/429, invalid requests) are never transient.
+    """
+
+    def __init__(self, message: str = "", *, transient: bool = False,
+                 status: int | None = None):
+        super().__init__(message)
+        self.transient = transient
+        self.status = status
 
 
 class ConfigError(CyberOpsError):

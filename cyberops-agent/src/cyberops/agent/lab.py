@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import shutil
 import ssl
+import sys
 import subprocess
 import tempfile
 import threading
@@ -80,6 +81,22 @@ class _LabHandler(BaseHTTPRequestHandler):
         return
 
 
+class _LabHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer that stays quiet about expected client disconnects.
+
+    TLS version-floor probes and similar bounded clients abort connections
+    mid-exchange, which surfaces as ConnectionResetError/BrokenPipeError
+    tracebacks from socketserver. Those are expected for this lab; anything
+    else still goes through the default noisy handler (never suppressed).
+    """
+
+    def handle_error(self, request, client_address):
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionResetError, BrokenPipeError)):
+            return
+        super().handle_error(request, client_address)
+
+
 class LabServer(AbstractContextManager):
     """Serve only on loopback and clean up generated certs at context exit."""
 
@@ -101,7 +118,7 @@ class LabServer(AbstractContextManager):
              "-out", str(cert), "-days", "1", "-nodes", "-subj", "/CN=127.0.0.1",
              "-addext", "subjectAltName=IP:127.0.0.1"],
             capture_output=True, timeout=20, check=True)
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), _LabHandler)
+        self.server = _LabHTTPServer(("127.0.0.1", 0), _LabHandler)
         self.server.daemon_threads = True
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.minimum_version = ssl.TLSVersion.TLSv1_2
