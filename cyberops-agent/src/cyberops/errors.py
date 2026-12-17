@@ -28,13 +28,23 @@ class ProviderError(CyberOpsError):
     (the agent loop retries those exactly once); ``status`` carries the
     HTTP status when the provider returned one. Permanent failures
     (401/402/403/404/429, invalid requests) are never transient.
+
+    ``category`` is a stable machine-readable failure class for diagnostics
+    (for example ``client_timeout``, ``connection_refused``, ``dns_failure``,
+    ``authentication_failed``, ``billing_exhausted``, ``permission_restricted``,
+    ``rate_limited``, ``upstream_server_error``, ``invalid_response``), and
+    ``detail`` is a short, sanitized upstream message. Neither ever contains
+    request headers, credentials, or request contents.
     """
 
     def __init__(self, message: str = "", *, transient: bool = False,
-                 status: int | None = None):
+                 status: int | None = None, category: str = "",
+                 detail: str = ""):
         super().__init__(message)
         self.transient = transient
         self.status = status
+        self.category = category
+        self.detail = detail
 
 
 class ConfigError(CyberOpsError):

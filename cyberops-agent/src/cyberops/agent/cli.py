@@ -60,6 +60,17 @@ def ensure_omniroute(progress=print) -> None:
     raise ProviderError("OmniRoute did not become healthy before the startup timeout")
 
 
+def _announce_provider(provider: OmniRouteProvider, models: list[dict]) -> None:
+    """Report readiness facts, including the limits of combo routing."""
+    print(f"OmniRoute authenticated; selected model {provider.model} passed tool-call verification "
+          f"({len(models)} models advertised).")
+    if provider.is_routing_combo:
+        print("Note: this model is an OmniRoute routing combo; each request may be served by a "
+              "different upstream model, so readiness does not guarantee later inference.")
+    if provider.last_served_model:
+        print(f"Readiness probe was served by: {provider.last_served_model}.")
+
+
 def _mode_budget(mode: str, args) -> AgentBudget:
     presets = {
         "quick": dict(max_iterations=7, max_http_requests=20, max_crawl_depth=1, max_pages=8,
@@ -151,8 +162,7 @@ def main(argv: list[str] | None = None) -> int:
             budget = _mode_budget(args.mode or "standard", args)
             ensure_omniroute()
             models = provider.connect_and_verify()
-            print(f"OmniRoute authenticated; selected model {provider.model} passed tool-call verification "
-                  f"({len(models)} models advertised).")
+            _announce_provider(provider, models)
             registry = SkillRegistry(settings.skills_path())
             registry.discover()
             with LabServer() as lab:
@@ -172,8 +182,7 @@ def main(argv: list[str] | None = None) -> int:
             budget = _mode_budget(mode, args)
             ensure_omniroute()
             models = provider.connect_and_verify()
-            print(f"OmniRoute authenticated; selected model {provider.model} passed tool-call verification "
-                  f"({len(models)} models advertised).")
+            _announce_provider(provider, models)
             registry = SkillRegistry(settings.skills_path())
             registry.discover()
             agent = AssessmentAgent(settings, registry, provider,

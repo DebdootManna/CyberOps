@@ -14,15 +14,56 @@ root `run.py` checks Docker, starts the existing Compose project only when it
 is absent, waits for health, authenticates, lists models, and sends a forced
 tool-call canary before contacting the target.
 
-Export these values in the environment before running. CyberOps does not read
-`.env` automatically:
+### Create the Python environment
+
+Run these commands from the repository root. Check that the selected Python
+is version 3.11 or newer before creating the virtual environment:
 
 ```bash
-export OMNIROUTE_BASE_URL=http://127.0.0.1:20128/v1
-export OMNIROUTE_MODEL='your-available-model-id'
-export OMNIROUTE_API_KEY='your-local-OmniRoute-key'
-python3 run.py
+python3 --version
+python3 -m venv .venv
+source .venv/bin/activate
 ```
+
+Use the OpenAI-compatible `/v1` base path shown in OmniRoute's Quick Start;
+do not use `/api/v1`. `OMNIROUTE_API_KEY` is an OmniRoute client key created
+under **API Keys**, separate from Gemini or Mistral provider credentials. If
+OmniRoute is reinitialized, create a new client key and replace the old value.
+
+### Load OmniRoute settings and run
+
+CyberOps does not load `.env` automatically. On first setup, copy the example
+and edit it to uncomment and fill in the three `OMNIROUTE_*` values. Do not
+overwrite an existing `.env` that contains your local settings.
+
+```bash
+cp .env.example .env
+# Edit .env and set OMNIROUTE_BASE_URL, OMNIROUTE_MODEL, and OMNIROUTE_API_KEY.
+chmod 600 .env
+set -a; source .env; set +a
+python run.py
+```
+
+The `source` command exports the values from `.env` into the current shell.
+Run it again in each new terminal before running CyberOps.
+
+### Repair a broken virtual environment
+
+After a Homebrew Python upgrade or reinstall, an existing `.venv` can still
+point to the old Python framework and fail with `dyld: Library not loaded`.
+Recreate only the ignored virtual environment, using an installed Python
+3.11+ interpreter. If `python3` is not that interpreter, substitute an
+installed command such as `python3.14`.
+
+```bash
+deactivate 2>/dev/null || true
+python3 --version
+python3 -m venv --clear --copies .venv
+source .venv/bin/activate
+```
+
+`--clear` replaces files inside `.venv` only; it does not modify `.env`,
+OmniRoute data, or assessment reports. Then load `.env` as shown above.
 
 Provide the target URL, exact authorized host scope, assessment mode, explicit
 authorization, and an attester name when prompted. No wildcard host scope is

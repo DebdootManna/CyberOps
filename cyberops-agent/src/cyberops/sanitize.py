@@ -71,6 +71,30 @@ def redact_obj(value, terms: list[str] | tuple[str, ...] = ()):
     return value
 
 
+_SECRET_PATTERNS = (
+    # Authorization header material, in case an upstream error echoes it.
+    re.compile(r"(?i)\bbearer\s+[^\s,;\"']+"),
+    # Common provider key shapes (sk-..., pk-..., rk-...).
+    re.compile(r"\b(?:sk|pk|rk)-[A-Za-z0-9][A-Za-z0-9._-]{4,}"),
+    # key=value / key: value credential pairs.
+    re.compile(r"(?i)\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|password)\b"
+               r"\s*[:=]\s*[^\s,;\"']+"),
+)
+
+
+def sanitize_diagnostic(value: object, max_chars: int = 300) -> str:
+    """Single-line, length-capped diagnostic text with credential-like spans removed.
+
+    Used for upstream error messages before they reach evidence or reports.
+    It never receives headers, so the only credential risk is an upstream
+    message that echoes one; those spans are replaced with ``[REDACTED]``.
+    """
+    text = sanitize_text(value, 1000)
+    for pattern in _SECRET_PATTERNS:
+        text = pattern.sub("[REDACTED]", text)
+    return sanitize_text(text, max_chars)
+
+
 def sanitize_header_value(value: object, max_chars: int = 256) -> str:
     """Single-line printable-ASCII header value (V-02 CRLF injection guard).
 

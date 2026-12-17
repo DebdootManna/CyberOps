@@ -4,11 +4,17 @@ Actual assessments call :meth:`connect_and_verify` before target contact. It
 checks authenticated model discovery and proves that the selected model can
 return a structured tool call. Credentials are accepted only from Settings,
 which loads the canonical OMNIROUTE_* environment variables.
+
+Failures are classified for diagnostics (transport category, HTTP status,
+sanitized upstream detail) without ever including request headers or
+credentials. Transient timeout/connectivity failures stay retryable; HTTP
+status failures stay permanent.
 """
 
 from __future__ import annotations
 
 import json
+import socket
 import urllib.error
 import urllib.request
 from typing import Any
@@ -16,8 +22,52 @@ from urllib.parse import urlsplit
 
 from ..config import Settings
 from ..errors import ProviderError
+from ..sanitize import sanitize_diagnostic
 
 MAX_RESPONSE_BYTES = 1_000_000
+
+# HTTP status classes returned by OmniRoute (or its upstream) are permanent
+# for retry purposes: retrying the same request cannot fix authentication,
+# billing, permissions, or a rate limit. Only transport failures retry.
+_HTTP_FAILURES: dict[int, tuple[str, str]] = {
+    401: ("authentication_failed",
+          "HTTP 401: authentication rejected the configured API key "
+          "(invalid or rejected API credentials)"),
+    402: ("billing_exhausted",
+          "HTTP 402: OmniRoute or its upstream provider requires payment "
+          "(credits exhausted)"),
+    403: ("permission_restricted",
+          "HTTP 403: access denied by OmniRoute "
+          "(check model subscription-tier or permission restrictions)"),
+    404: ("not_found",
+          "HTTP 404: requested OmniRoute endpoint or model was not found"),
+    429: ("rate_limited", "HTTP 429: OmniRoute rate limit reached"),
+}
+
+
+def _timeout_failure(timeout: float) -> ProviderError:
+    return ProviderError(
+        f"OmniRoute request timed out after {timeout:g}s with no response "
+        "(client-side timeout)",
+        transient=True, category="client_timeout")
+
+
+def _transport_failure(reason: object, timeout: float) -> ProviderError:
+    """Classify a transport failure. Exception text is never included."""
+    if isinstance(reason, TimeoutError):
+        return _timeout_failure(timeout)
+    if isinstance(reason, socket.gaierror):
+        return ProviderError("OmniRoute hostname could not be resolved (DNS failure)",
+                             transient=True, category="dns_failure")
+    if isinstance(reason, ConnectionRefusedError):
+        return ProviderError(
+            "OmniRoute connection refused (is the OmniRoute service listening?)",
+            transient=True, category="connection_refused")
+    if isinstance(reason, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
+        return ProviderError("OmniRoute connection was reset or aborted by the peer",
+                             transient=True, category="connection_reset")
+    return ProviderError(f"OmniRoute connectivity failure ({type(reason).__name__})",
+                         transient=True, category="connectivity_failure")
 
 
 class OmniRouteProvider:
@@ -28,6 +78,9 @@ class OmniRouteProvider:
         self.model = (settings.llm_model or "").strip()
         self.api_key = settings.llm_api_key or ""
         self._selected_model_metadata: dict[str, str] = {}
+        # Last upstream model reported by OmniRoute for a chat completion.
+        # With routing combos ("auto") this can differ on every request.
+        self.last_served_model = ""
         self._opener = opener or urllib.request.urlopen
         parts = urlsplit(self.base_url)
         hostname = (parts.hostname or "").lower()
@@ -46,11 +99,53 @@ class OmniRouteProvider:
         return {"provider": self.name, "base_url": f"{parts.scheme}://{parts.netloc}{parts.path}",
                 "model": self.model, "selected_model_metadata": dict(self._selected_model_metadata)}
 
+    @property
+    def is_routing_combo(self) -> bool:
+        """True when the configured model is an OmniRoute routing combo.
+
+        A combo resolves to a different upstream model per request, so a
+        successful readiness probe cannot guarantee later inference.
+        """
+        return self._selected_model_metadata.get("owned_by") == "combo"
+
     def _require_config(self) -> None:
         if not self.api_key:
             raise ProviderError("OMNIROUTE_API_KEY is not set; refusing unauthenticated inference")
         if not self.model:
             raise ProviderError("OMNIROUTE_MODEL is not set; refusing to guess a model")
+
+    @staticmethod
+    def _http_error_detail(exc: urllib.error.HTTPError) -> str:
+        """Bounded, sanitized upstream message from an HTTP error body.
+
+        Headers (and therefore Authorization material) are never read.
+        """
+        try:
+            raw = exc.read(4096)
+        except Exception:
+            return ""
+        if isinstance(raw, str):
+            text = raw
+        elif isinstance(raw, (bytes, bytearray)) and raw:
+            text = bytes(raw).decode("utf-8", "replace")
+        else:
+            return ""
+        message = ""
+        try:
+            value = json.loads(text)
+        except json.JSONDecodeError:
+            message = text
+        else:
+            if isinstance(value, dict):
+                error = value.get("error")
+                if isinstance(error, dict):
+                    message = str(error.get("message") or error.get("code")
+                                  or error.get("type") or "")
+                elif error:
+                    message = str(error)
+                if not message:
+                    message = str(value.get("message") or "")
+        return sanitize_diagnostic(message)
 
     def _request(self, method: str, suffix: str, payload: dict | None = None,
                  timeout: float = 20.0) -> dict:
@@ -65,61 +160,92 @@ class OmniRouteProvider:
             with self._opener(req, timeout=timeout) as resp:
                 raw = resp.read(MAX_RESPONSE_BYTES + 1)
                 if len(raw) > MAX_RESPONSE_BYTES:
-                    raise ProviderError("OmniRoute response exceeded the 1 MB limit")
+                    raise ProviderError("OmniRoute response exceeded the 1 MB limit",
+                                        category="response_too_large")
                 try:
                     value = json.loads(raw.decode("utf-8"))
                 except (UnicodeDecodeError, json.JSONDecodeError):
-                    raise ProviderError("OmniRoute returned invalid JSON") from None
+                    raise ProviderError("OmniRoute returned invalid JSON",
+                                        category="invalid_response") from None
         except urllib.error.HTTPError as exc:
-            if exc.code == 401:
-                reason = "HTTP 401: authentication rejected the configured API key (invalid or rejected API credentials)"
-            elif exc.code == 403:
-                reason = "HTTP 403: access denied by OmniRoute (check model subscription-tier or permission restrictions)"
-            elif exc.code == 404:
-                reason = "requested OmniRoute endpoint or model was not found"
-            elif exc.code == 429:
-                reason = "OmniRoute rate limit reached"
-            elif exc.code >= 500:
-                reason = "OmniRoute provider is temporarily unavailable"
-            else:
-                reason = f"OmniRoute returned HTTP {exc.code}"
-            # HTTP status failures are permanent for retry purposes (incl.
-            # 401/402/403/429 and 5xx): only transport timeout/connectivity
-            # failures below are marked transient.
-            raise ProviderError(reason, status=exc.code) from None
-        except (TimeoutError, urllib.error.URLError, OSError):
-            raise ProviderError("OmniRoute request failed or timed out", transient=True) from None
+            category, reason = _HTTP_FAILURES.get(exc.code, ("", ""))
+            if not category:
+                if exc.code >= 500:
+                    category = "upstream_server_error"
+                    reason = (f"HTTP {exc.code}: OmniRoute or its upstream provider "
+                              "returned a server error")
+                else:
+                    category = "http_error"
+                    reason = f"OmniRoute returned HTTP {exc.code}"
+            detail = self._http_error_detail(exc)
+            try:
+                exc.close()
+            except Exception:
+                pass
+            raise ProviderError(reason, status=exc.code, category=category,
+                                detail=detail) from None
+        except urllib.error.URLError as exc:
+            raise _transport_failure(exc.reason, timeout) from None
+        except TimeoutError:
+            raise _timeout_failure(timeout) from None
+        except (ConnectionRefusedError, ConnectionResetError, ConnectionAbortedError,
+                BrokenPipeError) as exc:
+            raise _transport_failure(exc, timeout) from None
+        except OSError as exc:
+            raise _transport_failure(exc, timeout) from None
         except ProviderError:
             raise
         except Exception as exc:
             # Do not include exception text: transport exceptions can include
             # request headers, endpoint query strings, or credential material.
-            raise ProviderError(f"OmniRoute request failed ({type(exc).__name__})") from None
+            raise ProviderError(f"OmniRoute request failed ({type(exc).__name__})",
+                                category="unexpected_error") from None
         if not isinstance(value, dict):
-            raise ProviderError("OmniRoute response must be a JSON object")
+            raise ProviderError("OmniRoute response must be a JSON object",
+                                category="invalid_response")
+        if value.get("error") and not value.get("choices"):
+            error = value.get("error")
+            if isinstance(error, dict):
+                detail = sanitize_diagnostic(error.get("message") or error.get("code")
+                                             or error.get("type") or "")
+            else:
+                detail = sanitize_diagnostic(error)
+            raise ProviderError("OmniRoute returned an error payload instead of a completion",
+                                category="provider_error", detail=detail)
         return value
 
     def list_models(self) -> list[dict]:
         payload = self._request("GET", "/models")
         items = payload.get("data")
         if not isinstance(items, list):
-            raise ProviderError("OmniRoute /models response has no data list")
+            raise ProviderError("OmniRoute /models response has no data list",
+                                category="invalid_response")
         return [item for item in items if isinstance(item, dict) and isinstance(item.get("id"), str)]
 
     def chat(self, messages: list[dict], tools: list[dict] | None = None,
              tool_choice: str | dict = "auto", timeout: float = 45.0) -> dict:
+        self.last_served_model = ""
         payload: dict[str, Any] = {"model": self.model, "messages": messages,
                                    "temperature": 0}
         if tools is not None:
             payload["tools"] = tools
             payload["tool_choice"] = tool_choice
         response = self._request("POST", "/chat/completions", payload, timeout=timeout)
+        served = response.get("model")
+        if isinstance(served, str):
+            self.last_served_model = served[:128]
         choices = response.get("choices")
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-            raise ProviderError("OmniRoute chat response has no choices")
+            raise ProviderError("OmniRoute chat response has no choices",
+                                category="invalid_model_response")
         message = choices[0].get("message")
         if not isinstance(message, dict):
-            raise ProviderError("OmniRoute chat response has no assistant message")
+            raise ProviderError("OmniRoute chat response has no assistant message",
+                                category="invalid_model_response")
+        calls = message.get("tool_calls")
+        if calls is not None and not isinstance(calls, list):
+            raise ProviderError("OmniRoute chat response contained malformed tool_calls",
+                                category="tool_call_protocol_error")
         return message
 
     def connect_and_verify(self) -> list[dict]:
@@ -128,10 +254,12 @@ class OmniRouteProvider:
         models = self.list_models()
         ids = [item["id"] for item in models]
         if self.model not in ids:
-            raise ProviderError("configured OMNIROUTE_MODEL is not present in authenticated /v1/models")
+            raise ProviderError("configured OMNIROUTE_MODEL is not present in authenticated /v1/models",
+                                category="model_not_advertised")
         selected = next(item for item in models if item["id"] == self.model)
         self._selected_model_metadata = {
-            key: str(selected[key])[:128] for key in ("id", "owned_by", "provider", "name")
+            key: str(selected[key])[:128]
+            for key in ("id", "owned_by", "provider", "name", "context_length", "max_output_tokens")
             if isinstance(selected.get(key), (str, int, float))
         }
         probe_name = "cyberops_readiness_probe"
@@ -160,7 +288,8 @@ class OmniRouteProvider:
                 valid_probe = True
                 break
         if not valid_probe:
-            raise ProviderError("configured OmniRoute model did not return the required tool call")
+            raise ProviderError("configured OmniRoute model did not return the required tool call",
+                                category="tool_call_protocol_error")
         return models
 
     # Legacy provider protocol methods remain for older CLI/API consumers.

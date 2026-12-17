@@ -97,6 +97,8 @@ class AssessmentAgent:
         self._iterations_used = 0
         self._completed = False
         self._provider_error: str = ""
+        self._provider_failure: dict = {}
+        self._served_models: list[str] = []
         self._model_notes: dict = {"summary": "", "limitations": []}
         self.audit: AuditLog | None = None
         self._audit_failed = False
@@ -311,37 +313,54 @@ class AssessmentAgent:
             self._emit(f"Planning next assessment action ({self._iterations_used}/{self.budget.max_iterations}).")
             message = None
             retried = False
+            turn_started = time.monotonic()
+            last_timeout = 0.0
             while True:
                 remaining = self.budget.max_duration_seconds - (
                     time.monotonic() - self.budget.started_monotonic)
                 if remaining <= 0:
                     self._emit("Assessment duration budget exhausted; stopping the model loop.")
                     break
+                last_timeout = min(90.0, remaining)
                 try:
                     message = self.provider.chat(messages, tools=schemas, tool_choice="auto",
-                                                 timeout=min(90.0, remaining))
+                                                 timeout=last_timeout)
+                    served = getattr(self.provider, "last_served_model", "")
+                    if isinstance(served, str) and served and served not in self._served_models:
+                        self._served_models.append(served)
                     break
                 except ProviderError as exc:
                     transient = bool(getattr(exc, "transient", False))
+                    category = str(getattr(exc, "category", "") or "")
                     if transient and not retried:
-                        retried = True
                         remaining_after = self.budget.max_duration_seconds - (
                             time.monotonic() - self.budget.started_monotonic)
                         backoff = min(self._provider_retry_backoff, max(0.0, remaining_after))
                         if remaining_after > backoff:
-                            self._emit("OmniRoute transient timeout/connectivity failure; "
+                            retried = True
+                            label = category or "timeout/connectivity"
+                            self._emit(f"OmniRoute transient failure ({label}); "
                                        f"retrying once after {backoff:.1f}s with the same conversation.")
                             if backoff > 0:
                                 time.sleep(backoff)
                             continue
                     self._provider_error = sanitize_text(exc, 300)
-                    self._obs("omniroute_chat", self.tools.target.url,
-                              {"error": self._provider_error, "provider": self.provider.name,
-                               "model": self.provider.model,
-                               "transient": transient,
-                               "status": getattr(exc, "status", None),
-                               "retry_attempted": retried})
-                    self._emit(f"OmniRoute inference stopped: {self._provider_error}. Saving partial evidence.")
+                    failure = {
+                        "error": self._provider_error, "provider": self.provider.name,
+                        "model": self.provider.model, "transient": transient,
+                        "status": getattr(exc, "status", None),
+                        "category": category or ("transient_error" if transient else "provider_error"),
+                        "detail": sanitize_text(getattr(exc, "detail", ""), 300),
+                        "retry_attempted": retried,
+                        "attempts": 2 if retried else 1,
+                        "timeout_seconds": round(last_timeout, 1),
+                        "elapsed_seconds": round(time.monotonic() - turn_started, 2),
+                        "served_models": list(self._served_models[-5:]),
+                    }
+                    item = self._obs("omniroute_chat", self.tools.target.url, failure)
+                    self._provider_failure = {**failure, "evidence_id": item["id"]}
+                    self._emit(f"OmniRoute inference stopped [{failure['category']}]: "
+                               f"{self._provider_error}. Saving partial evidence.")
                     break
             if message is None:
                 break
@@ -459,13 +478,24 @@ class AssessmentAgent:
         if not self._completed:
             unsupported.append("The model did not call complete_assessment before the loop stopped.")
         if self._provider_error:
-            unsupported.append("OmniRoute inference failed after reconnaissance; this is a partial assessment.")
+            category = self._provider_failure.get("category", "")
+            unsupported.append(
+                f"OmniRoute inference failed ({category}) after reconnaissance; "
+                "this is a partial assessment." if category else
+                "OmniRoute inference failed after reconnaissance; this is a partial assessment.")
         if self._audit_failed:
             unsupported.append("Audit logging failed during the assessment; the agent stopped further tool execution.")
         errors = [{"tool": x["data"].get("tool", ""), "error": x["data"].get("error", ""),
                    "evidence_id": x["id"], "classification": "error"}
                   for x in self.tools.observations if x["tool"] == "tool_error"]
         errors.extend({"tool": "omniroute_chat", "error": x["data"].get("error", ""),
+                       "category": x["data"].get("category", ""),
+                       "status": x["data"].get("status"),
+                       "detail": x["data"].get("detail", ""),
+                       "retry_attempted": x["data"].get("retry_attempted"),
+                       "attempts": x["data"].get("attempts"),
+                       "timeout_seconds": x["data"].get("timeout_seconds"),
+                       "elapsed_seconds": x["data"].get("elapsed_seconds"),
                        "evidence_id": x["id"], "classification": "error"}
                       for x in self.tools.observations if x["tool"] == "omniroute_chat")
         inconclusive.extend(errors)
@@ -532,6 +562,9 @@ class AssessmentAgent:
                           "tool": x["tool"], "url": x["url"], "timestamp": x["timestamp"]}
                          for x in self.tools.observations],
         }
+        if self._served_models:
+            report["provider"]["served_models"] = list(self._served_models)
+        report["provider_failure"] = dict(self._provider_failure) if self._provider_failure else None
         return report
 
     def _save(self, report: dict) -> tuple[Path, Path, Path]:
@@ -592,8 +625,23 @@ class AssessmentAgent:
                     f"- Deterministic observations (not necessarily vulnerabilities): {report['executive_summary']['confirmed_observations']}",
                     f"- Potential model interpretations (unconfirmed): {report['executive_summary']['potential_interpretations']}",
                     f"- Agent completed: {report['executive_summary']['agent_completed']}",
-                    f"- Summary: {md_escape(report['agent_summary']['text'])}",
-                    "", "## Assessment methodology", ""]
+                    f"- Summary: {md_escape(report['agent_summary']['text'])}"]
+        failure = report.get("provider_failure")
+        if failure:
+            md_lines += [
+                "", "## Provider failure (diagnostic)", "",
+                f"- Category: {md_escape(failure.get('category', ''))}",
+                f"- Message: {md_escape(failure.get('error', ''))}",
+                f"- HTTP status: {failure.get('status') if failure.get('status') is not None else 'none'}",
+                f"- Transient: {failure.get('transient')}; retry attempted: {failure.get('retry_attempted')}; "
+                f"attempts: {failure.get('attempts')}",
+                f"- Request timeout: {failure.get('timeout_seconds')}s; elapsed: {failure.get('elapsed_seconds')}s",
+                f"- Upstream detail: {md_escape(failure.get('detail') or '(none returned)')}",
+                f"- Upstream models served earlier: "
+                f"{md_escape(', '.join(failure.get('served_models', [])) or 'none recorded')}",
+                f"- Evidence: `{md_escape(failure.get('evidence_id', ''))}`",
+            ]
+        md_lines += ["", "## Assessment methodology", ""]
         md_lines += [f"- {md_escape(x)}" for x in report["methodology"]]
         md_lines += ["", "## Target and authorized scope", "",
                      f"- Target: {md_escape(report['target'])}",
@@ -651,7 +699,11 @@ class AssessmentAgent:
                 md_lines.append(f"- Remediation: {md_escape(finding['remediation'])}")
             md_lines.append("")
         md_lines += ["", "## Inconclusive checks", ""]
-        md_lines += [f"- {md_escape(x['tool'])}: {md_escape(x['error'])} — `{md_escape(x['evidence_id'])}`"
+        md_lines += [f"- {md_escape(x['tool'])}" +
+                     (f" [{md_escape(x.get('category'))}]" if x.get("category") else "") +
+                     f": {md_escape(x['error'])}" +
+                     (f" (upstream detail: {md_escape(x['detail'])})" if x.get("detail") else "") +
+                     f" — `{md_escape(x['evidence_id'])}`"
                      for x in report["errors_and_inconclusive"]] or ["- None recorded."]
         md_lines += ["", "## Unsupported / not checked", ""] + [f"- {md_escape(x)}" for x in report["unsupported_checks"]]
         md_lines += ["", "## Evidence integrity", "",
@@ -678,7 +730,11 @@ class AssessmentAgent:
         surface = report["attack_surface"]
         skills_html = list_html([f"{x['name']} ({x['id']})" for x in report["skills_activated"]])
         checks_html = list_html([f"{x['tool']} — {x['url']} — {x['evidence_id']}" for x in report["checks_executed"]])
-        inconclusive_html = list_html([f"{x['tool']}: {x['error']} [{x['evidence_id']}]" for x in report["errors_and_inconclusive"]])
+        inconclusive_html = list_html([
+            f"{x['tool']}" + (f" [{x.get('category')}]" if x.get("category") else "") +
+            f": {x['error']}" + (f" (detail: {x['detail']})" if x.get("detail") else "") +
+            f" [{x['evidence_id']}]"
+            for x in report["errors_and_inconclusive"]])
         unsupported_html = list_html(report["unsupported_checks"])
         routes_html = list_html(surface["routes_and_links"])
         pages_html = list_html([f"{x.get('url', '')} — HTTP {x.get('status', '?')}; {x.get('content_type', '')}; {x.get('evidence_id', '')}"
@@ -692,6 +748,17 @@ class AssessmentAgent:
         dns_html = list_html([f"{name}: {', '.join(values) or '(no records returned)'}"
                               for name, values in surface["dns_records"].items()])
         methods_html = list_html(report["methodology"])
+        failure_html = ""
+        if report.get("provider_failure"):
+            f = report["provider_failure"]
+            failure_html = ("<h2>Provider failure (diagnostic)</h2><p>" + html.escape(
+                f"{f.get('category')}: {f.get('error')} "
+                f"(HTTP status: {f.get('status') if f.get('status') is not None else 'none'}; "
+                f"transient: {f.get('transient')}; retry attempted: {f.get('retry_attempted')}; "
+                f"attempts: {f.get('attempts')}; timeout: {f.get('timeout_seconds')}s; "
+                f"elapsed: {f.get('elapsed_seconds')}s; "
+                f"upstream detail: {f.get('detail') or 'none'}; "
+                f"models served earlier: {', '.join(f.get('served_models', [])) or 'none recorded'})") + "</p>")
         evidence_summary = "Aggregate evidence run " + report["aggregate_evidence_ref"]["run_id"] + "; SHA-256 " + report["aggregate_evidence_ref"]["sha256"]
         html_path.write_text("<!doctype html><html lang='en'><meta charset='utf-8'><title>CyberOps assessment</title>" +
                              "<style>body{font:16px system-ui;max-width:60rem;margin:2rem auto;padding:0 1rem}section{border:1px solid #ccc;padding:1rem;margin:1rem 0}code{overflow-wrap:anywhere}</style><body><h1>CyberOps Assessment</h1><p>" +
@@ -701,8 +768,8 @@ class AssessmentAgent:
                              str(report["executive_summary"]["confirmed_observations"]) +
                              " (not necessarily vulnerabilities); potential interpretations: " +
                              str(report["executive_summary"]["potential_interpretations"]) +
-                             "</p><p>" + html.escape(report["agent_summary"]["text"]) +
-                             "</p><h2>Methodology</h2><ul>" + methods_html + "</ul>" +
+                             "</p><p>" + html.escape(report["agent_summary"]["text"]) + "</p>" + failure_html +
+                             "<h2>Methodology</h2><ul>" + methods_html + "</ul>" +
                              "<h2>Authorized scope</h2><p>" + html.escape(", ".join(report["authorized_scope"]["exact_hosts"])) +
                              "</p><h2>Attack surface</h2><p>Pages: " + str(len(surface["pages"])) +
                              "; API endpoints: " + str(len(surface["api_endpoints"])) +
