@@ -46,10 +46,18 @@ brute force, or denial-of-service tests are performed. The private-address
 opt-in is loopback-only.
 
 Deterministic HTTP findings are reported as confirmed observations, not
-confirmed exploitability. Model interpretations remain potential and must
-cite actual observation IDs, impact, remediation, and their responsible
-activated skill. Reports include crawl coverage, request/iteration budgets,
-inconclusive checks, unsupported checks, and evidence hashes.
+confirmed exploitability. Every finding carries provenance: `owning_skill`
+(the guidance category), `origin` (`deterministic_catalogue` or
+`model_interpretation`), and whether that skill was actually activated
+during the run; the legacy `skill` field mirrors `owning_skill` and must
+not be read as proof of activation. Model interpretations remain potential
+and must cite actual observation IDs, impact, remediation, and their
+responsible activated skill. Reports include crawl coverage,
+request/iteration/page budgets, per-check source (bootstrap vs
+model-directed) and outcome, inconclusive checks, unsupported checks, and
+evidence hashes. The CLI exits 0 only when the agent loop finished *and*
+required coverage was satisfied; a finished-but-partial assessment exits
+non-zero.
 
 ## Configuration and data
 
@@ -72,16 +80,32 @@ Run from this directory:
 PYTHONPATH=src ../.venv/bin/python -m unittest discover -s tests -v
 ```
 
-Current result: **184 tests, 184 passing, 0 expected failures, 0 unexpected
-successes, and 0 unexpected failures.** One legacy permission-denial message
-was aligned with its existing test contract. TLS timeout results are checked
-as inconclusive rather than protocol refusals or certificate failures. No test
-makes an external assessment request or requires real OmniRoute credentials.
+Current result: **263 tests, 262 passing, 1 skipped, 0 failures.** (The skip
+is a pre-existing optional-dependency skip.) No test makes an external
+assessment request or requires real OmniRoute credentials; model responses
+in tests are scripted fakes and targets are ephemeral loopback servers.
 
-## Compatibility notes
+## Two assessment paths (active vs legacy)
+
+CyberOps retains two distinct assessment paths. Only one is the current,
+recommended workflow:
+
+- **Active agent path (recommended).** Entry point: repository-root
+  `python3 run.py` (no subcommand), which launches
+  `cyberops.agent.cli` → `AssessmentAgent`. OmniRoute with the configured
+  model is mandatory here; the run fails closed if the gateway, model, or
+  tool calling is unavailable. There is no production mock fallback —
+  `MockProvider` and the scripted fakes exist for automated tests only.
+  This path produces the JSON/Markdown/HTML assessment reports.
+- **Legacy orchestration path (retained for compatibility/history).**
+  Entry points: the root launcher subcommands (`python3 run.py start|stop|
+  …`, which reach the supervisor/dashboard stack) and the package CLI
+  `cyberops.cli` (planner/orchestrator over the fixed capability tools).
+  The launcher, supervisor, dashboard, and ASGI API components belong to
+  this legacy stack; they do not implement the dynamic model-directed
+  agent loop and should not be treated as the agent interface.
 
 The package version remains `0.2.1` pending a release review of the changed
-CLI entry point and assessment workflow. The older `cyberops.cli`, ASGI API,
-dashboard, and supervisor are retained for compatibility and historical use;
-they do not implement the new dynamic agent loop. Use the root `python3
-run.py` entry point for the actual agent workflow.
+CLI entry point and assessment workflow. Historical design documents under
+`docs/architecture/` (v0.1–v0.3) describe earlier iterations and are marked
+as such; `AGENT-RESET-IMPLEMENTATION.md` describes the active agent reset.

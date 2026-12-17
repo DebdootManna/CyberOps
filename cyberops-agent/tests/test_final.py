@@ -104,16 +104,20 @@ class EvidenceVerifyTests(unittest.TestCase):
 
 
 class CorsCatalogueTests(unittest.TestCase):
-    def test_wildcard_with_credentials_is_medium(self):
+    def test_wildcard_with_credentials_is_low_and_not_claimed_exploitable(self):
+        # CORS-01: no Origin was sent and browsers block credentialed
+        # wildcard reads, so this is a configuration observation only.
         _c, findings = http_catalogue(200, [
             ("Access-Control-Allow-Origin", "*"),
             ("Access-Control-Allow-Credentials", "true")])
         f = [x for x in findings if x.check == "cors_wildcard_credentials"]
-        self.assertEqual(len(f), 1); self.assertEqual(f[0].severity, "Medium")
+        self.assertEqual(len(f), 1); self.assertEqual(f[0].severity, "Low")
+        self.assertIn("not established", f[0].title)
+        self.assertIn("Origin header sent: no", f[0].observed)
 
-    def test_wildcard_alone_low_specific_origin_observed_only(self):
+    def test_wildcard_alone_informational_specific_origin_observed_only(self):
         _c, findings = http_catalogue(200, [("Access-Control-Allow-Origin", "*")])
-        self.assertEqual([x.severity for x in findings if x.check == "cors_allow_origin_wildcard"], ["Low"])
+        self.assertEqual([x.severity for x in findings if x.check == "cors_allow_origin_wildcard"], ["Informational"])
         checks, findings2 = http_catalogue(200, [("Access-Control-Allow-Origin", "https://app.example.com")])
         self.assertFalse([x for x in findings2 if x.check.startswith("cors")])
         self.assertTrue(any(c["check"] == "cors_allow_origin" for c in checks))

@@ -20,7 +20,9 @@ from ..errors import CyberOpsError, ProviderError, ToolError, ValidationError
 from ..reporting.report import md_escape
 from ..sanitize import sanitize_text
 from ..skills.registry import SkillRegistry
-from .webtools import AgentBudget, WebsiteTools, WebTarget, _safe_display_url, validate_target
+from .webtools import (AgentBudget, WebsiteTools, WebTarget, _safe_display_url,
+                       _validate_url, validate_target)
+from ..sanitize import redact_obj
 
 
 def _schema(name: str, description: str, properties: dict, required: list[str]) -> dict:
@@ -80,24 +82,51 @@ def _is_page_candidate(url: str) -> bool:
     return not path.endswith(_ASSET_SUFFIXES)
 
 
-def _build_url_inventory(page_map: dict, observations: list[dict]) -> dict:
+def _as_list(value) -> list:
+    """COV-01-R4: malformed optional evidence (e.g. a string where a list
+    belongs, or None) yields an empty list — never iteration over its
+    characters and never a crash, and never credit for coverage."""
+    return list(value) if isinstance(value, (list, tuple, set)) else []
+
+
+def _build_url_inventory(page_map: dict, observations: list[dict], *,
+                         target: WebTarget | None = None,
+                         allowed_hosts: set[str] | None = None,
+                         allow_private_lab: bool = False) -> dict:
     """Separate verified fetches from discovered and unverified URL references.
 
     Each URL appears once, in the highest-precedence category it reached:
     verified_fetched > discovered_links > sitemap_urls > unverified_references.
     ``sources`` keeps every discovery path that mentioned it, and ``verified``
     is true only for URLs the fetch mechanism actually retrieved.
+
+    Identity is the canonical URL when available (DISC-01-R2); the stored
+    ``url`` is always the redacted display form. When ``target`` is given,
+    sitemap/robots/crawl URLs are scope-validated before they may enter the
+    in-scope inventory (DISC-01-R1) — out-of-scope URLs are excluded.
     """
     order = ("verified_fetched", "discovered_links", "sitemap_urls", "unverified_references")
     entries: dict[str, dict] = {}
 
-    def add(url: str, category: str, source: str, evidence_id: str = "", **extra) -> None:
+    def add(url: str, category: str, source: str, evidence_id: str = "", *,
+            identity: str | None = None, **extra) -> None:
         if not isinstance(url, str) or not url:
             return
-        entry = entries.get(url)
+        key = identity if isinstance(identity, str) and identity else url
+        if key not in entries and "=[redacted]" in url:
+            # Query values are redacted in stored observations, so a crawl
+            # route's display identity cannot be matched to the canonical
+            # page-link identity by URL alone; merge same-display entries
+            # here. (Path-segment redactions are NOT merged: distinct
+            # canonical URLs must remain distinct, per DISC-01-R2.)
+            for existing_key, existing in entries.items():
+                if existing["url"] == url:
+                    key = existing_key
+                    break
+        entry = entries.get(key)
         if entry is None:
-            entry = entries[url] = {"url": url, "category": category,
-                                   "sources": [], "evidence_ids": []}
+            entry = entries[key] = {"url": url, "category": category,
+                                    "sources": [], "evidence_ids": []}
         if order.index(category) < order.index(entry["category"]):
             entry["category"] = category
         if source not in entry["sources"]:
@@ -107,25 +136,57 @@ def _build_url_inventory(page_map: dict, observations: list[dict]) -> dict:
         for key, value in extra.items():
             entry.setdefault(key, value)
 
-    for url, page in page_map.items():
-        add(url, "verified_fetched", "fetch", page.get("evidence_id", ""),
+    def scoped(url) -> tuple[str, str] | None:
+        """Return (display, canonical) for an in-scope URL, else None."""
+        if not isinstance(url, str) or not url:
+            return None
+        if target is None:
+            return url, url
+        try:
+            candidate = _validate_url(url, target, allowed_hosts or set(),
+                                      allow_private_lab)
+        except Exception:
+            return None
+        return _safe_display_url(candidate.url), candidate.url
+
+    pages = page_map if isinstance(page_map, dict) else {}
+    for url, page in pages.items():
+        if not isinstance(page, dict):
+            continue
+        display = page.get("url") if isinstance(page.get("url"), str) and page.get("url") else url
+        add(display, "verified_fetched", "fetch", page.get("evidence_id", ""),
+            identity=url if isinstance(url, str) else display,
             http_status=page.get("status"), content_type=page.get("content_type", ""))
-    for _url, page in page_map.items():
-        for link in page.get("links", []):
-            add(link, "discovered_links", "html", page.get("evidence_id", ""))
-    for item in observations:
+    for _url, page in pages.items():
+        if not isinstance(page, dict):
+            continue
+        links = _as_list(page.get("links"))
+        canonical_links = _as_list(page.get("_canonical_links"))
+        for index, link in enumerate(links):
+            identity = canonical_links[index] if index < len(canonical_links) else link
+            add(link, "discovered_links", "html", page.get("evidence_id", ""),
+                identity=identity if isinstance(identity, str) else link)
+    for item in _as_list(observations):
+        if not isinstance(item, dict):
+            continue
         data = item.get("data") if isinstance(item.get("data"), dict) else {}
         if item.get("tool") == "crawl_site":
-            for route in data.get("routes_discovered", []):
-                add(route, "discovered_links", "crawl", item["id"])
+            for route in _as_list(data.get("routes_discovered")):
+                found = scoped(route)
+                if found:
+                    add(found[0], "discovered_links", "crawl", item.get("id", ""), identity=found[1])
         elif item.get("tool") == "inspect_robots_sitemap":
-            for url in data.get("sitemaps", []):
-                add(url, "sitemap_urls", "robots.txt", item["id"])
-            for url in data.get("locations", []):
-                add(url, "sitemap_urls", "sitemap.xml", item["id"])
+            for url in _as_list(data.get("sitemaps")):
+                found = scoped(url)
+                if found:
+                    add(found[0], "sitemap_urls", "robots.txt", item.get("id", ""), identity=found[1])
+            for url in _as_list(data.get("locations")):
+                found = scoped(url)
+                if found:
+                    add(found[0], "sitemap_urls", "sitemap.xml", item.get("id", ""), identity=found[1])
         elif item.get("tool") == "inspect_javascript":
-            for url in data.get("same_origin_route_references", []):
-                add(url, "unverified_references", "javascript", item["id"])
+            for url in _as_list(data.get("same_origin_route_references")):
+                add(url, "unverified_references", "javascript", item.get("id", ""))
     inventory: dict[str, list[dict]] = {key: [] for key in order}
     for entry in entries.values():
         entry["verified"] = entry["category"] == "verified_fetched"
@@ -135,18 +196,47 @@ def _build_url_inventory(page_map: dict, observations: list[dict]) -> dict:
     return inventory
 
 
+def _coerce_count(value) -> int:
+    """COV-01-R4: counts that are missing/malformed (strings, bools, None,
+    negatives) count as zero — malformed evidence never earns coverage."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return 0
+    return max(0, value)
+
+
 def evaluate_coverage(*, mode: str, https: bool, pages_fetched: int,
                       http_requests_used: int, iterations_used: int,
                       checks: set[str], model_actions: int, candidate_pages: int,
                       scripts: int, api_routes: int, skills_activated: int,
                       elapsed_seconds: float, model_justification: bool,
-                      provider_failure: bool, audit_failure: bool) -> dict:
+                      provider_failure: bool, audit_failure: bool,
+                      completion_reason: str = "") -> dict:
     """Application-side coverage verdict; the model cannot declare this itself.
 
     Expectations scale with mode and with what the target actually exposed:
     page breadth uses an unverified-candidate floor rather than demanding that
     every discovered URL be crawled, so a genuinely small target can complete.
+
+    COV-01-R4/COV-01-R3: malformed counters/checks are coerced
+    conservatively (to zero/empty) instead of crashing or being mistaken
+    for satisfied coverage; budget-exhaustion completion reasons are
+    recorded in the basis without changing the expectation semantics.
     """
+    pages_fetched = _coerce_count(pages_fetched)
+    http_requests_used = _coerce_count(http_requests_used)
+    iterations_used = _coerce_count(iterations_used)
+    model_actions = _coerce_count(model_actions)
+    candidate_pages = _coerce_count(candidate_pages)
+    scripts = _coerce_count(scripts)
+    api_routes = _coerce_count(api_routes)
+    skills_activated = _coerce_count(skills_activated)
+    checks = {c for c in checks if isinstance(c, str)} if isinstance(checks, (set, list, tuple)) else set()
+    mode = mode if isinstance(mode, str) else ""
+    https = bool(https)
+    try:
+        elapsed_seconds = max(0.0, float(elapsed_seconds))
+    except (TypeError, ValueError):
+        elapsed_seconds = 0.0
     expectations: list[dict] = []
 
     def expect(identifier: str, required: bool, satisfied: bool, detail: str = "") -> None:
@@ -192,6 +282,7 @@ def evaluate_coverage(*, mode: str, https: bool, pages_fetched: int,
                       "candidate_pages": candidate_pages, "scripts": scripts,
                       "api_routes": api_routes, "skills_activated": skills_activated,
                       "checks": sorted(checks),
+                      "completion_reason": completion_reason if isinstance(completion_reason, str) else "",
                       "elapsed_seconds": round(elapsed_seconds, 2)}}
 
 
@@ -224,6 +315,17 @@ class AssessmentAgent:
         self.provider_verified = provider_verified
         self.progress = progress or (lambda message: print(message, flush=True))
         self.budget = (budget or AgentBudget()).clamp()
+        # SEC-02: the configured redirect limit governs the active agent
+        # path (Settings already clamps it to 0..5).
+        try:
+            self.budget.max_redirects = max(0, min(5, int(settings.http_max_redirects)))
+        except (TypeError, ValueError, AttributeError):
+            pass
+        # CHK-01: evidence IDs produced during bootstrap reconnaissance.
+        self._bootstrap_evidence_ids: set[str] = set()
+        # COV-02: text-only/empty model responses and their correction.
+        self._model_response_events: list[dict] = []
+        self._correction_attempted = False
         self.activated: dict[str, dict] = {}
         self.tools: WebsiteTools | None = None
         self._iterations_used = 0
@@ -384,6 +486,7 @@ class AssessmentAgent:
 
     def _bootstrap(self, target: WebTarget, resolved: list[str]) -> None:
         assert self.tools is not None
+        bootstrap_before = {x["id"] for x in self.tools.observations}
         self._emit("Validating exact host scope and resolved destination.")
         scope_obs = self._obs("validate_scope", target.url,
                               {"authorized_hosts": sorted(self.tools.allowed_hosts),
@@ -413,6 +516,7 @@ class AssessmentAgent:
         except CyberOpsError as exc:
             self._tool_error("inspect_robots_sitemap", str(exc))
         self._emit(f"Initial reconnaissance recorded {len(self.tools.observations)} evidence items.")
+        self._bootstrap_evidence_ids = {x["id"] for x in self.tools.observations} - bootstrap_before
         if self.audit is not None and not self.audit.record(
                 "initial_reconnaissance_finished", assessment_id=self._assessment_id,
                 evidence_count=len(self.tools.observations),
@@ -516,9 +620,32 @@ class AssessmentAgent:
                 break
             calls = message.get("tool_calls")
             if not isinstance(calls, list) or not calls:
-                self._stop_reason = "no_tool_call"
-                self._emit("The model ended its turn without a registered tool call; stopping safely.")
-                break
+                # COV-02: exactly one bounded corrective turn per assessment.
+                # The invalid response is recorded, one corrective request
+                # asks the model to choose a permitted action or explicitly
+                # complete with justification, and a second invalid response
+                # stops safely — never an unbounded retry loop and never a
+                # silent conversion to success.
+                self._model_response_events.append({
+                    "event": "text_only_response",
+                    "iteration": self._iterations_used,
+                    "corrective_attempted": bool(getattr(self, "_correction_attempted", False)),
+                    "content_preview": sanitize_text(message.get("content"), 200)})
+                if getattr(self, "_correction_attempted", False):
+                    self._stop_reason = "no_tool_call_after_correction"
+                    self._emit("The model again returned no valid tool call after correction; stopping safely.")
+                    break
+                self._correction_attempted = True
+                self._emit("The model ended its turn without a registered tool call; requesting one corrective response.")
+                content = message.get("content")
+                if isinstance(content, str) and content:
+                    messages.append({"role": "assistant", "content": content})
+                messages.append({"role": "user", "content":
+                                 "Your previous response contained no valid tool call. "
+                                 "You must now either select one permitted tool action with a concise reason, "
+                                 "or call complete_assessment with a summary justifying why no further safe checks are needed. "
+                                 "Do not respond with text only."})
+                continue
             # Preserve the OpenAI-compatible assistant tool-call envelope.
             messages.append({"role": "assistant", "content": message.get("content"), "tool_calls": calls})
             # P2: multiple independent activate_skill calls may execute in one
@@ -582,31 +709,52 @@ class AssessmentAgent:
     def _report(self, target: WebTarget, scope: list[str], mode: str) -> dict:
         assert self.tools is not None
         findings = self.tools.all_findings()
+        # EVID-02: configured redaction terms apply to report content too.
+        # redact_obj returns copies, so recorded evidence (and its hash
+        # semantics) are never mutated.
+        if self.settings.redaction_terms:
+            findings = redact_obj(findings, self.settings.redaction_terms)
+        # PROV-01: backfill provenance for any finding source that predates
+        # the explicit fields; `skill_activated` reflects skills actually
+        # activated during this assessment (see skills_activated list).
+        for _finding in findings:
+            if isinstance(_finding, dict):
+                _finding.setdefault("owning_skill", _finding.get("skill", ""))
+                _finding.setdefault(
+                    "origin",
+                    "model_interpretation" if _finding.get("classification") == "potential_model_interpretation"
+                    else "deterministic_catalogue")
+                _finding["skill_activated"] = _finding.get("owning_skill", "") in self.activated
         page_map = self.tools.pages
         external_hosts = set()
         parameters, forms, scripts, cookies, api_routes, tech = set(), [], set(), [], [], set()
-        dns_records, tls_details = {}, None
+        dns_records, dns_results, tls_details = {}, {}, None
         inconclusive = []
         for page in page_map.values():
-            parameters.update(page.get("query_parameter_names", []))
-            forms.extend(page.get("forms", []))
-            scripts.update(page.get("script_urls", []))
-            cookies.extend(page.get("cookies", []))
-            external_hosts.update(page.get("external_link_hosts", []))
-            external_hosts.update(page.get("external_script_hosts", []))
-            for name, value in page.get("headers", []):
-                if name.lower() in ("server", "x-powered-by"):
-                    tech.add(f"{name}: {value}")
+            if not isinstance(page, dict):
+                continue
+            parameters.update(x for x in _as_list(page.get("query_parameter_names")) if isinstance(x, str))
+            forms.extend(x for x in _as_list(page.get("forms")) if isinstance(x, dict))
+            scripts.update(x for x in _as_list(page.get("script_urls")) if isinstance(x, str))
+            cookies.extend(x for x in _as_list(page.get("cookies")) if isinstance(x, dict))
+            external_hosts.update(x for x in _as_list(page.get("external_link_hosts")) if isinstance(x, str))
+            external_hosts.update(x for x in _as_list(page.get("external_script_hosts")) if isinstance(x, str))
+            for header in _as_list(page.get("headers")):
+                if isinstance(header, (list, tuple)) and len(header) == 2:
+                    name, value = header
+                    if isinstance(name, str) and name.lower() in ("server", "x-powered-by"):
+                        tech.add(f"{name}: {value}")
         for item in self.tools.observations:
             if item["tool"] == "lookup_dns":
-                dns_records = item["data"].get("dns_records", {})
+                dns_records = item["data"].get("dns_records", {}) if isinstance(item["data"].get("dns_records", {}), dict) else {}
+                dns_results = item["data"].get("dns_results", {}) if isinstance(item["data"].get("dns_results", {}), dict) else {}
                 inconclusive.extend({"tool": "lookup_dns", "error": x, "evidence_id": item["id"],
                                      "classification": "inconclusive"}
-                                    for x in item["data"].get("not_checked", []) + item["data"].get("errors", []))
+                                    for x in _as_list(item["data"].get("not_checked")) + _as_list(item["data"].get("errors")))
             if item["tool"] == "inspect_tls":
                 tls_details = item["data"]
             if item["tool"] == "inspect_openapi":
-                api_routes.extend(item["data"].get("routes", []))
+                api_routes.extend(x for x in _as_list(item["data"].get("routes")) if isinstance(x, dict))
                 if item["data"].get("found") is False:
                     inconclusive.append({"tool": "inspect_openapi",
                                          "error": "No public OpenAPI specification found at checked common paths.",
@@ -614,7 +762,7 @@ class AssessmentAgent:
             if item["tool"] == "crawl_site":
                 inconclusive.extend({"tool": "crawl_site", "error": x, "evidence_id": item["id"],
                                      "classification": "inconclusive"}
-                                    for x in item["data"].get("errors", []))
+                                    for x in _as_list(item["data"].get("errors")))
         unsupported = [
             "Authentication and authenticated-only routes were not tested.",
             "Forms and state-changing requests were identified but never submitted.",
@@ -646,21 +794,26 @@ class AssessmentAgent:
                        "evidence_id": x["id"], "classification": "error"}
                       for x in self.tools.observations if x["tool"] == "omniroute_chat")
         inconclusive.extend(errors)
-        auth_interfaces = [url for url, page in page_map.items()
-                           if any(word in url.lower() for word in ("login", "signin", "sign-in", "auth", "account", "session"))
-                           or any(any(field.get("type", "").lower() == "password"
-                                      for field in form.get("inputs", [])) for form in page.get("forms", []))]
-        security_headers = [{"url": url, "headers": [[name, value] for name, value in page.get("headers", [])
-                                                       if name.lower() in {"strict-transport-security",
-                                                                           "content-security-policy",
-                                                                           "x-frame-options",
-                                                                           "x-content-type-options",
-                                                                           "referrer-policy",
-                                                                           "permissions-policy",
-                                                                           "access-control-allow-origin",
-                                                                           "access-control-allow-credentials"}]}
-                            for url, page in page_map.items()]
-        inventory = _build_url_inventory(page_map, self.tools.observations)
+        def _page_display(page) -> str:
+            return page.get("url", "") if isinstance(page, dict) and isinstance(page.get("url", ""), str) else ""
+
+        auth_interfaces = [_page_display(page) for _key, page in page_map.items() if isinstance(page, dict)
+                           and (any(word in _page_display(page).lower() for word in ("login", "signin", "sign-in", "auth", "account", "session"))
+                           or any(any(isinstance(field, dict) and str(field.get("type", "")).lower() == "password"
+                                      for field in _as_list(form.get("inputs")))
+                                  for form in _as_list(page.get("forms")) if isinstance(form, dict)))]
+        _security_header_names = {"strict-transport-security", "content-security-policy",
+                                  "x-frame-options", "x-content-type-options", "referrer-policy",
+                                  "permissions-policy", "access-control-allow-origin",
+                                  "access-control-allow-credentials", "vary"}
+        security_headers = [{"url": _page_display(page),
+                             "headers": [[h[0], h[1]] for h in _as_list(page.get("headers"))
+                                         if isinstance(h, (list, tuple)) and len(h) == 2
+                                         and isinstance(h[0], str) and h[0].lower() in _security_header_names]}
+                            for page in page_map.values() if isinstance(page, dict)]
+        inventory = _build_url_inventory(page_map, self.tools.observations, target=target,
+                                         allowed_hosts=self.tools.allowed_hosts,
+                                         allow_private_lab=self.tools.allow_private_lab)
         checks = {item["tool"] for item in self.tools.observations}
         candidate_pages = len({
             entry["url"]
@@ -668,6 +821,20 @@ class AssessmentAgent:
             for entry in inventory[key] if _is_page_candidate(entry["url"])
         })
         elapsed = time.monotonic() - self.budget.started_monotonic
+        # COV-01-R3: distinguish HTTP-request vs page budget exhaustion.
+        budget_exhaustion_reason = ""
+        for _item in self.tools.observations:
+            _data = _item.get("data") if isinstance(_item.get("data"), dict) else {}
+            _texts = []
+            if _item.get("tool") == "tool_error" and isinstance(_data.get("error"), str):
+                _texts.append(_data["error"])
+            if _item.get("tool") == "crawl_site":
+                _texts.extend(x for x in _as_list(_data.get("errors")) if isinstance(x, str))
+            for _text in _texts:
+                if "HTTP request budget exhausted" in _text:
+                    budget_exhaustion_reason = "http_request_budget_exhausted"
+                elif "page budget exhausted" in _text:
+                    budget_exhaustion_reason = "page_budget_exhausted"
         if self._provider_error:
             completion_reason = "provider_failure"
         elif self._audit_failed:
@@ -676,11 +843,17 @@ class AssessmentAgent:
             completion_reason = "model_completed"
         elif self._stop_reason:
             completion_reason = self._stop_reason
+        elif budget_exhaustion_reason:
+            completion_reason = budget_exhaustion_reason
         elif self._iterations_used >= self.budget.max_iterations:
             completion_reason = "iteration_budget_exhausted"
         else:
             completion_reason = "stopped"
-        completion_message = self._model_notes.get("summary", "") if self._completed else ""
+        # EVID-02: model-authored text is redacted for the report copy;
+        # recorded evidence observations are never mutated.
+        model_notes = redact_obj(dict(self._model_notes), self.settings.redaction_terms) \
+            if self.settings.redaction_terms else self._model_notes
+        completion_message = model_notes.get("summary", "") if self._completed else ""
         coverage = evaluate_coverage(
             mode=mode, https=target.scheme == "https", pages_fetched=len(page_map),
             http_requests_used=self.budget.http_requests_used,
@@ -689,7 +862,8 @@ class AssessmentAgent:
             scripts=len(scripts), api_routes=len(api_routes),
             skills_activated=len(self.activated), elapsed_seconds=elapsed,
             model_justification=bool(completion_message),
-            provider_failure=bool(self._provider_error), audit_failure=self._audit_failed)
+            provider_failure=bool(self._provider_error), audit_failure=self._audit_failed,
+            completion_reason=completion_reason)
         budget_usage = {
             "iterations_used": self._iterations_used,
             "iterations_budget": self.budget.max_iterations,
@@ -719,6 +893,37 @@ class AssessmentAgent:
                 and elapsed < self.budget.max_duration_seconds
                 and self.budget.http_requests_used < self.budget.max_http_requests),
         }
+        # CHK-01: every attempted check carries its source, outcome,
+        # evidence references, and error — failed checks never disappear
+        # and nothing unexecuted is labelled successful.
+        checks_executed: list[dict] = []
+        for item in self.tools.observations:
+            source = "bootstrap" if item["id"] in self._bootstrap_evidence_ids else "model_directed"
+            if item["tool"] == "tool_error":
+                error_text = str(item["data"].get("error", ""))
+                checks_executed.append({
+                    "tool": str(item["data"].get("tool", "") or "unknown"),
+                    "source": source,
+                    "outcome": "skipped" if "budget exhausted" in error_text else "failed",
+                    "evidence_id": item["id"], "evidence_ids": [item["id"]],
+                    "url": item["url"], "error": error_text})
+            elif item["tool"] == "omniroute_chat":
+                continue  # provider failure, reported separately
+            elif item["tool"] == "validate_scope":
+                checks_executed.append({
+                    "tool": "validate_scope", "source": "bootstrap", "outcome": "success",
+                    "evidence_id": item["id"], "evidence_ids": [item["id"]],
+                    "url": item["url"], "error": ""})
+            else:
+                checks_executed.append({
+                    "tool": item["tool"], "source": source, "outcome": "success",
+                    "evidence_id": item["id"], "evidence_ids": [item["id"]],
+                    "url": item["url"], "error": ""})
+        if target.scheme != "https" and not any(x["tool"] == "inspect_tls" for x in checks_executed):
+            checks_executed.append({
+                "tool": "inspect_tls", "source": "bootstrap", "outcome": "skipped",
+                "evidence_id": "", "evidence_ids": [], "url": target.url,
+                "error": "not applicable: target origin uses HTTP"})
         report = {
             "assessment_id": self._assessment_id,
             "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -735,7 +940,7 @@ class AssessmentAgent:
                                   "coverage_status": completion["coverage_status"],
                                   "coverage_completed": completion["coverage_completed"]},
             "completion": completion,
-            "agent_summary": {"text": self._model_notes.get("summary", ""),
+            "agent_summary": {"text": model_notes.get("summary", ""),
                               "label": "Model-authored summary; the evidence list is authoritative."},
             "methodology": [
                 "Collect the authorized hostname's A/AAAA resolution and available bounded DNS records.",
@@ -744,13 +949,14 @@ class AssessmentAgent:
                 "Follow same-origin links within configured page, depth, request, time, and response limits; do not submit forms or execute JavaScript/API operations.",
                 "Separate deterministic observations from model-proposed potential interpretations; every finding cites recorded evidence IDs.",
             ],
-            "attack_surface": {"pages": list(page_map.values()),
+            "attack_surface": {"pages": [{k: v for k, v in page.items() if not k.startswith("_")}
+                                         for page in page_map.values() if isinstance(page, dict)],
                                "routes_and_links": [entry["url"] for entry in inventory["verified_fetched"]],
                                "routes_and_links_deprecated": (
                                    "Deprecated: use url_inventory. This field now lists only "
                                    "verified fetched URLs, never discovered candidates."),
                                "url_inventory": inventory,
-                               "dns_records": dns_records, "tls": tls_details,
+                               "dns_records": dns_records, "dns_results": dns_results, "tls": tls_details,
                                "query_parameter_names": sorted(parameters), "forms": forms,
                                "forms_submitted": False, "scripts": sorted(scripts),
                                "api_endpoints": api_routes, "cookies": cookies,
@@ -759,11 +965,17 @@ class AssessmentAgent:
                                "technology_indicators": sorted(tech),
                                "external_dependency_hosts_observed": sorted(external_hosts)},
             "skills_activated": list(self.activated.values()),
-            "checks_executed": [{"tool": x["tool"], "evidence_id": x["id"], "url": x["url"]}
-                                for x in self.tools.observations if x["tool"] not in ("tool_error", "validate_scope")],
+            "checks_executed": checks_executed,
+            "model_response_events": list(self._model_response_events),
             "findings": findings,
-            "errors_and_inconclusive": inconclusive,
-            "unsupported_checks": list(dict.fromkeys(unsupported + self._model_notes.get("limitations", []))),
+            "errors_and_inconclusive": inconclusive + [
+                {"tool": "model_response",
+                 "error": "Model returned an empty/text-only response with no valid tool call"
+                          + ("; stopped after one corrective turn." if event.get("corrective_attempted")
+                             else "; one corrective turn was requested."),
+                 "evidence_id": "", "classification": "error"}
+                for event in self._model_response_events],
+            "unsupported_checks": list(dict.fromkeys(unsupported + [x for x in _as_list(model_notes.get("limitations", [])) if isinstance(x, str)])),
             "coverage": {"pages_fetched": len(page_map), "pages_budget": self.budget.max_pages,
                          "http_requests_used": self.budget.http_requests_used,
                          "http_request_budget": self.budget.max_http_requests,
@@ -847,7 +1059,11 @@ class AssessmentAgent:
                      if completion["coverage_unmet"] else
                      "- Coverage expectations: all required expectations met"),
                     f"- Completion reason: {md_escape(completion['reason'])}",
-                    f"- Summary: {md_escape(report['agent_summary']['text'])}"]
+                    f"- Budget usage: {completion['budget_usage']['http_requests_used']}/{completion['budget_usage']['http_requests_budget']} HTTP requests; "
+                    f"{completion['budget_usage']['pages_fetched']}/{completion['budget_usage']['pages_budget']} pages; "
+                    f"{completion['budget_usage']['iterations_used']}/{completion['budget_usage']['iterations_budget']} iterations; "
+                    f"{completion['budget_usage']['duration_seconds']}s elapsed",
+                    f"- Summary ({md_escape(report['agent_summary']['label'])}): {md_escape(report['agent_summary']['text'])}"]
         failure = report.get("provider_failure")
         if failure:
             md_lines += [
@@ -909,12 +1125,24 @@ class AssessmentAgent:
         md_lines += ["", "### Cookies (values not stored)", ""]
         md_lines += [f"- {md_escape(json.dumps(x, sort_keys=True))}" for x in report["attack_surface"]["cookies"]] or ["- None observed."]
         md_lines += ["", "### DNS records", ""]
-        for name, values in report["attack_surface"]["dns_records"].items():
-            md_lines.append(f"- {md_escape(name)}: {md_escape(', '.join(values) or '(no records returned)')}")
+        dns_results = report["attack_surface"].get("dns_results", {}) or {}
+        if dns_results:
+            for name, result in dns_results.items():
+                values = result.get("values", []) if isinstance(result, dict) else []
+                status = result.get("status", "unknown") if isinstance(result, dict) else "unknown"
+                detail = (", ".join(values) if values else
+                          f"(query failed: {result.get('error', '')})" if status == "error" else
+                          "(not checked)" if status == "not_checked" else "(no records returned)")
+                md_lines.append(f"- {md_escape(name)} ({md_escape(result.get('query_name', ''))} [{md_escape(status)}]): {md_escape(detail)}")
+        else:
+            for name, values in report["attack_surface"]["dns_records"].items():
+                md_lines.append(f"- {md_escape(name)}: {md_escape(', '.join(values) or '(no records returned)')}")
         md_lines += ["", "## Skills activated", ""]
         md_lines += [f"- {md_escape(x['name'])} (`{md_escape(x['id'])}`)" for x in report["skills_activated"]] or ["- None."]
         md_lines += ["", "## Checks executed", ""]
-        md_lines += [f"- `{md_escape(x['tool'])}` — {md_escape(x['url'])} — `{md_escape(x['evidence_id'])}`"
+        md_lines += [f"- `{md_escape(x['tool'])}` [{md_escape(x.get('source', ''))}; {md_escape(x.get('outcome', ''))}]"
+                     + (f" — error: {md_escape(x['error'])}" if x.get("error") else "")
+                     + f" — {md_escape(x['url'])} — `{md_escape(x['evidence_id'])}`"
                      for x in report["checks_executed"]] or ["- None."]
         md_lines += ["", "## Findings", ""]
         if not report["findings"]:
@@ -926,7 +1154,10 @@ class AssessmentAgent:
                              f"- Affected URL: {md_escape(finding.get('affected_url', ''))}",
                              f"- Impact: {md_escape(finding.get('impact', ''))}",
                              f"- Detection method: {md_escape(finding.get('detection_method', ''))}",
-                             f"- Responsible skill: {md_escape(finding.get('skill', ''))}",
+                             f"- Owning skill: {md_escape(finding.get('owning_skill', finding.get('skill', '')))} "
+                             f"(origin: {md_escape(finding.get('origin', ''))}; "
+                             f"skill activated during assessment: {finding.get('skill_activated')}; "
+                             f"legacy skill field: {md_escape(finding.get('skill', ''))})",
                              f"- Observed / analysis: {md_escape(finding.get('observed', finding.get('explanation', '')))}",
                              f"- Evidence: {md_escape(', '.join(finding.get('evidence_ids', [])))}"])
             if finding.get("remediation"):
@@ -957,13 +1188,18 @@ class AssessmentAgent:
                         "Impact: " + html.escape(f.get("impact", "")) + "</p><p>" +
                         "Observed / analysis: " + html.escape(f.get("observed", f.get("explanation", ""))) +
                         "</p><p>Remediation: " + html.escape(f.get("remediation", "")) +
-                        "</p><p>Skill: " + html.escape(f.get("skill", "")) + "</p><p>Evidence: " +
+                        "</p><p>Owning skill: " + html.escape(f.get("owning_skill", f.get("skill", ""))) +
+                        " · Origin: " + html.escape(f.get("origin", "")) +
+                        " · Skill activated during assessment: " + html.escape(str(f.get("skill_activated"))) +
+                        " · Legacy skill field: " + html.escape(f.get("skill", "")) + "</p><p>Evidence: " +
                         html.escape(", ".join(f.get("evidence_ids", []))) + "</p></section>"
                         for f in report["findings"])
         list_html = lambda values: "".join("<li>" + html.escape(str(value)) + "</li>" for value in values) or "<li>None recorded.</li>"
         surface = report["attack_surface"]
         skills_html = list_html([f"{x['name']} ({x['id']})" for x in report["skills_activated"]])
-        checks_html = list_html([f"{x['tool']} — {x['url']} — {x['evidence_id']}" for x in report["checks_executed"]])
+        checks_html = list_html([f"{x['tool']} [{x.get('source', '')}; {x.get('outcome', '')}]"
+                                 + (f" — error: {x['error']}" if x.get("error") else "")
+                                 + f" — {x['url']} — {x['evidence_id']}" for x in report["checks_executed"]])
         inconclusive_html = list_html([
             f"{x['tool']}" + (f" [{x.get('category')}]" if x.get("category") else "") +
             f": {x['error']}" + (f" (detail: {x['detail']})" if x.get("detail") else "") +
@@ -989,8 +1225,17 @@ class AssessmentAgent:
                                  for x in surface["security_headers"]])
         forms_html = list_html([json.dumps(x, sort_keys=True) for x in surface["forms"]])
         cookies_html = list_html([json.dumps(x, sort_keys=True) for x in surface["cookies"]])
-        dns_html = list_html([f"{name}: {', '.join(values) or '(no records returned)'}"
-                              for name, values in surface["dns_records"].items()])
+        _dns_results = surface.get("dns_results", {}) or {}
+        if _dns_results:
+            dns_html = list_html([
+                f"{name} ({r.get('query_name', '')} [{r.get('status', 'unknown')}]): "
+                + (", ".join(r.get("values", [])) if r.get("values") else
+                   f"(query failed: {r.get('error', '')})" if r.get("status") == "error" else
+                   "(not checked)" if r.get("status") == "not_checked" else "(no records returned)")
+                for name, r in _dns_results.items() if isinstance(r, dict)])
+        else:
+            dns_html = list_html([f"{name}: {', '.join(values) or '(no records returned)'}"
+                                  for name, values in surface["dns_records"].items()])
         methods_html = list_html(report["methodology"])
         failure_html = ""
         if report.get("provider_failure"):
@@ -1003,8 +1248,18 @@ class AssessmentAgent:
                 f"elapsed: {f.get('elapsed_seconds')}s; "
                 f"upstream detail: {f.get('detail') or 'none'}; "
                 f"models served earlier: {', '.join(f.get('served_models', [])) or 'none recorded'})") + "</p>")
-        completion_html = ("<p>Agent completed: " + html.escape(str(report["executive_summary"]["agent_completed"])) +
+        _budget = completion.get("budget_usage", {})
+        completion_html = ("<p>Assessment ID: " + html.escape(report["assessment_id"]) + "</p>" +
+                           "<p>Agent completed: " + html.escape(str(report["executive_summary"]["agent_completed"])) +
                            " (completion reason: " + html.escape(str(completion["reason"])) + ")</p>" +
+                           "<p>Budget usage: " + html.escape(
+                               f"{_budget.get('http_requests_used')}/{_budget.get('http_requests_budget')} HTTP requests; "
+                               f"{_budget.get('pages_fetched')}/{_budget.get('pages_budget')} pages; "
+                               f"{_budget.get('iterations_used')}/{_budget.get('iterations_budget')} iterations; "
+                               f"{_budget.get('duration_seconds')}s elapsed") + "</p>" +
+                           "<p>Assessment completeness: " + html.escape(
+                               "coverage requirements satisfied" if completion.get("coverage_completed")
+                               else "partial — required coverage expectations were not all met; treat findings as a partial assessment") + "</p>" +
                            "<p>Coverage status: " + html.escape(str(completion["coverage_status"])) +
                            " (coverage_completed: " + html.escape(str(completion["coverage_completed"])) +
                            "; required expectations met: " + html.escape(str(completion["coverage_required_met"])) + ")</p>" +
@@ -1020,7 +1275,8 @@ class AssessmentAgent:
                              str(report["executive_summary"]["confirmed_observations"]) +
                              " (not necessarily vulnerabilities); potential interpretations: " +
                              str(report["executive_summary"]["potential_interpretations"]) +
-                             "</p><p>" + html.escape(report["agent_summary"]["text"]) + "</p>" + completion_html + failure_html +
+                             "</p><p>Model-generated summary (" + html.escape(report["agent_summary"]["label"]) + "): " +
+                             html.escape(report["agent_summary"]["text"]) + "</p>" + completion_html + failure_html +
                              "<h2>Methodology</h2><ul>" + methods_html + "</ul>" +
                              "<h2>Authorized scope</h2><p>" + html.escape(", ".join(report["authorized_scope"]["exact_hosts"])) +
                              "</p><h2>Attack surface</h2><p>Pages: " + str(len(surface["pages"])) +
@@ -1076,8 +1332,14 @@ class AssessmentAgent:
         self._run_loop(target, hosts, mode)
         report = self._report(target, sorted(hosts), mode)
         self._save(report)
-        if self._completed:
-            self._emit("Assessment complete; evidence-backed report saved.")
+        # COV-01-R1: `agent_completed` (loop finished via the model) and
+        # `coverage_completed` (required coverage satisfied) are distinct;
+        # only the latter justifies an unconditional success message.
+        if self._completed and report["completion"]["coverage_completed"]:
+            self._emit("Assessment complete; required coverage satisfied. Evidence-backed report saved.")
+        elif self._completed:
+            self._emit("Assessment finished but coverage is incomplete (partial assessment); "
+                       "evidence-backed partial report saved.")
         else:
             self._emit("Assessment incomplete; partial evidence-backed report saved.")
         return report

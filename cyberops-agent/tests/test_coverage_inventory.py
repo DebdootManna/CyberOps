@@ -198,12 +198,17 @@ class CoverageCompletionTests(unittest.TestCase):
         self.assertIsNotNone(report["provider_failure"])
 
     def test_no_tool_call_termination_is_recorded(self):
+        # COV-02: one corrective turn is attempted; a second text-only
+        # response stops safely with no_tool_call_after_correction.
         with tempfile.TemporaryDirectory() as tmp, LabServer() as site:
-            _a, _p, _prog, report = run_agent([{"content": "I think we are done."}], site.url, tmp)
+            _a, provider, _p, report = run_agent(
+                [{"content": "I think we are done."}, {"content": "Still just text."}], site.url, tmp)
+        self.assertEqual(provider.call_count, 2)
         self.assertFalse(report["executive_summary"]["agent_completed"])
-        self.assertEqual(report["completion"]["reason"], "no_tool_call")
+        self.assertEqual(report["completion"]["reason"], "no_tool_call_after_correction")
         self.assertEqual(report["completion"]["completion_message"], "")
         self.assertFalse(report["completion"]["model_justification_provided"])
+        self.assertEqual(len(report["model_response_events"]), 2)
 
     def test_early_completion_justification_is_preserved_but_not_trusted(self):
         summary = "The target is a single static page; no further checks are justified."

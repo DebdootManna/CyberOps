@@ -71,6 +71,23 @@ def _announce_provider(provider: OmniRouteProvider, models: list[dict]) -> None:
         print(f"Readiness probe was served by: {provider.last_served_model}.")
 
 
+def _report_exit_code(report: dict, announce=print) -> int:
+    """COV-01-R1: exit 0 only when the agent loop finished AND the required
+    coverage was achieved. `agent_completed` alone (loop finished) must not
+    be reported as unconditional success for a partial assessment, and
+    provider/audit failures never succeed."""
+    agent_completed = bool((report.get("executive_summary") or {}).get("agent_completed"))
+    coverage_completed = bool((report.get("completion") or {}).get("coverage_completed"))
+    if agent_completed and coverage_completed:
+        announce("Assessment complete (coverage satisfied).")
+        return 0
+    if agent_completed:
+        announce("Assessment finished but coverage is incomplete (partial assessment).")
+    else:
+        announce("Assessment incomplete.")
+    return 1
+
+
 def _mode_budget(mode: str, args) -> AgentBudget:
     presets = {
         "quick": dict(max_iterations=7, max_http_requests=20, max_crawl_depth=1, max_pages=8,
@@ -201,7 +218,7 @@ def main(argv: list[str] | None = None) -> int:
         print("Reports:")
         for kind, path in report["report_paths"].items():
             print(f"  {kind}: {path}")
-        return 0 if report["executive_summary"]["agent_completed"] else 1
+        return _report_exit_code(report, print)
     except (CyberOpsError, LifecycleError, OSError, RuntimeError, EOFError) as exc:
         print(f"CyberOps could not start the assessment: {sanitize(str(exc))}", file=sys.stderr)
         return 1

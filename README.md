@@ -139,5 +139,16 @@ default `python3 run.py` assessment path is the agent CLI above. The earlier
 dashboard does not yet visualize the dynamic agent loop and should not be
 treated as the agent interface.
 
+There are two assessment paths:
+
+- **Active agent (recommended):** `python3 run.py` with no subcommand →
+  `cyberops-agent/src/cyberops/agent/cli.py`. OmniRoute is mandatory; Mock
+  providers are for automated tests only and are never a production
+  fallback.
+- **Legacy stack:** `python3 run.py start|stop|restart|status|doctor|setup|
+  logs` reaches the launcher/supervisor/dashboard, and the package-level
+  `cyberops.cli` reaches the older fixed-capability orchestrator. Neither
+  implements the model-directed agent loop.
+
 Package metadata remains `0.2.1`. Review command and API compatibility before
 choosing a release version for this agent reset.

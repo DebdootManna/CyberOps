@@ -169,34 +169,47 @@ def http_catalogue(status: int, headers: list[tuple[str, str]]) -> tuple[list[di
                                       vals[0], "(optionally minimise version detail)",
                                       "Optionally reduce banner detail; do not treat as a vulnerability."))
 
-    # CORS observation (single response only; no Origin was sent, so origin
-    # reflection cannot be assessed here — that stays explicitly not checked).
+    # CORS observation (CORS-01): a single recorded response, gathered
+    # without sending an Origin header. This describes observed header
+    # configuration only — it never demonstrates exploitable cross-origin
+    # access, and browsers refuse credentialed reads for a wildcard ACAO.
     acao = _hdr(headers, "Access-Control-Allow-Origin")
     acac = _hdr(headers, "Access-Control-Allow-Credentials")
+    vary = _hdr(headers, "Vary")
+    vary_value = vary[0].strip() if vary else "(absent)"
     if acao:
         val = acao[0].strip()
         creds = bool(acac and acac[0].strip().lower() == "true")
+        context = (f"Access-Control-Allow-Origin: {val}; "
+                   f"Access-Control-Allow-Credentials: {acac[0] if acac else '(absent)'}; "
+                   f"Vary: {vary_value}; Origin header sent: no")
         if val == "*" and creds:
-            add(_check("cors_wildcard_credentials", "present", f"ACAO=* ACAC={acac[0]}",
-                       "wildcard origin must not be combined with credentials", "Medium"))
+            add(_check("cors_wildcard_credentials", "present", context,
+                       "wildcard origin must not be combined with credentials", "Low"))
             findings.append(_finding(
                 "cors_wildcard_credentials",
-                "Wildcard CORS origin combined with credentials", "Medium",
-                "Catalogue: ACAO:* with Access-Control-Allow-Credentials:true is a dangerous "
-                "misconfiguration pattern (credentialed cross-origin reads intended for any site)",
-                f"Access-Control-Allow-Origin: {val}; Access-Control-Allow-Credentials: {acac[0]}",
+                "Wildcard CORS origin combined with credentials (configuration observed; exploitability not established)", "Low",
+                "Catalogue: ACAO:* with Access-Control-Allow-Credentials:true is a risky "
+                "configuration pattern, but browsers block credentialed cross-origin reads "
+                "for a wildcard origin and no Origin was sent here, so authenticated data "
+                "exposure was NOT demonstrated",
+                context,
                 "explicit origin allowlist; credentials only for trusted origins",
                 "Restrict Access-Control-Allow-Origin to named trusted origins when credentials are allowed."))
         elif val == "*":
-            add(_check("cors_allow_origin_wildcard", "observed", val,
-                       "explicit origin allowlist preferred", "Low"))
+            add(_check("cors_allow_origin_wildcard", "observed", context,
+                       "explicit origin allowlist preferred", "Informational"))
             findings.append(_finding(
-                "cors_allow_origin_wildcard", "Wildcard CORS origin allowed", "Low",
-                "Catalogue: ACAO:* exposes responses to any origin (content-dependent)",
-                "Access-Control-Allow-Origin: *", "explicit origin allowlist",
-                "Scope CORS to the origins that need access."))
+                "cors_allow_origin_wildcard",
+                "Wildcard CORS origin observed (configuration only; exploitability not established)", "Informational",
+                "Catalogue: ACAO:* permits any origin to read this response; without an "
+                "Origin probe, credentials context, or evidence the response carries "
+                "authenticated data, cross-origin exposure of sensitive data is not established",
+                context, "explicit origin allowlist",
+                "Scope CORS to the origins that need access; keep credentialed data off wildcard-allowed responses."))
         else:
-            add(_check("cors_allow_origin", "observed", val, "recorded (no Origin sent; reflection not assessed)"))
+            add(_check("cors_allow_origin", "observed", context,
+                       "recorded (no Origin sent; reflection and exploitability not assessed)"))
     else:
         add(_check("cors_allow_origin", "absent", "", "absent is the same-origin default (no finding)"))
 
@@ -242,10 +255,14 @@ def tls_catalogue(cert: dict, validation_error: str | None, negotiated: dict,
                                       "Catalogue: imminent expiry", f"{days_until_expiry} days remaining",
                                       "Renew before expiry", "Renew/rotate the certificate now."))
         elif days_until_expiry < 90:
-            add(_check("cert_expiry", "observed", f"{days_until_expiry}d", "recorded", "Low"))
-            findings.append(_finding("cert_expiry", "Certificate expires within 90 days", "Low",
-                                      "Catalogue: near-term expiry", f"{days_until_expiry} days remaining",
-                                      "Plan renewal", "Schedule renewal inside the normal rotation window."))
+            # TLS-01: a certificate inside the normal rotation window is a
+            # lifecycle-maintenance reminder, not a vulnerability signal.
+            add(_check("cert_expiry", "observed", f"{days_until_expiry}d", "recorded", "Informational"))
+            findings.append(_finding("cert_expiry", "Certificate expires within 90 days (maintenance reminder)", "Informational",
+                                      "Catalogue: routine certificate lifecycle maintenance",
+                                      f"{days_until_expiry} days remaining",
+                                      "Plan renewal inside the normal rotation window",
+                                      "Schedule renewal inside the normal rotation window; no confirmed vulnerability is implied."))
         else:
             add(_check("cert_expiry", "pass", f"{days_until_expiry}d", ">= 90 days remaining"))
 
