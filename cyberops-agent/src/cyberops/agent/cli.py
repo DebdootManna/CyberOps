@@ -194,6 +194,10 @@ def main(argv: list[str] | None = None) -> int:
               f"pages: {report['coverage']['pages_fetched']}; "
               f"HTTP requests: {report['coverage']['http_requests_used']}; "
               f"model iterations: {report['coverage']['agent_iterations']}")
+        completion = report.get("completion") or {}
+        print(f"Coverage: {completion.get('coverage_status', 'unknown')} "
+              f"(coverage_completed={completion.get('coverage_completed')}); "
+              f"completion reason: {completion.get('reason', 'unknown')}")
         print("Reports:")
         for kind, path in report["report_paths"].items():
             print(f"  {kind}: {path}")

@@ -127,6 +127,27 @@ def _likely_state_changing_get(path: str) -> bool:
     return bool(_STATE_CHANGING_GET.search(decoded))
 
 
+# Quoted JavaScript strings frequently contain regex fragments such as
+# "/([^\\/]*)", "/$" or "/*". This conservative filter rejects obvious regex
+# syntax and truncated fragments; passing it NEVER verifies that a URL exists.
+_JS_INVALID_PATH_RE = re.compile(r"[\\^\[\]{}|<>()*$`]")
+
+
+def _plausible_js_reference(value: str) -> bool:
+    """Syntax-only plausibility check for a quoted JS path-like string."""
+    if not isinstance(value, str) or not value or len(value) > 2048:
+        return False
+    try:
+        path = urlsplit(value).path or "/"
+    except ValueError:
+        return False
+    if any(ord(char) < 32 for char in path):
+        return False
+    if _JS_INVALID_PATH_RE.search(path):
+        return False
+    return not path.rstrip("/").endswith((",", ";", "="))
+
+
 def validate_target(url: str, scope: list[str], allow_private_lab: bool) -> tuple[WebTarget, set[str], list[str]]:
     try:
         parts = urlsplit(url)
@@ -620,8 +641,12 @@ class WebsiteTools:
         text = response["body"].decode("utf-8", "replace")
         route_pattern = re.compile(r"""(?:['"])((?:/|https?://)[^'"\s<>]{1,300})(?:['"])""")
         routes = []
+        rejected = 0
         for match in route_pattern.finditer(text[:self.budget.max_response_bytes]):
             value = match.group(1)
+            if not _plausible_js_reference(value):
+                rejected += 1
+                continue
             if value.startswith("/"):
                 value = urljoin(candidate.url, value)
             try:
@@ -635,7 +660,8 @@ class WebsiteTools:
                 break
         data = {"http_status": response["status"], "content_type": response["content_type"],
                 "body_bytes": response["body_bytes"], "body_capped": response["body_capped"],
-                "same_origin_route_references": routes, "script_executed": False}
+                "same_origin_route_references": routes,
+                "rejected_route_candidates": rejected, "script_executed": False}
         evidence = self._record("inspect_javascript", response["url"], data)
         self.progress(f"Static JavaScript inspection found {len(routes)} same-origin route references.")
         return {"evidence_id": evidence["id"], **data}
