@@ -110,6 +110,9 @@ class AssessmentAgent:
         # backoff, only for ProviderError(transient=True), only while the
         # assessment deadline still leaves room. Tests may set this to 0.
         self._provider_retry_backoff = 1.0
+        # HTTP 429 windows are per-minute; when the provider states no
+        # retry-after timing, wait one full window before the single retry.
+        self._rate_limit_backoff = 60.0
 
     def _emit(self, text: str) -> None:
         self.progress(sanitize_text(text, 512))
@@ -335,7 +338,16 @@ class AssessmentAgent:
                     if transient and not retried:
                         remaining_after = self.budget.max_duration_seconds - (
                             time.monotonic() - self.budget.started_monotonic)
-                        backoff = min(self._provider_retry_backoff, max(0.0, remaining_after))
+                        wait = getattr(exc, "retry_after_seconds", None)
+                        if category == "rate_limited":
+                            base_backoff = (float(wait) + (1.0 if wait else 0.0)
+                                            if isinstance(wait, (int, float))
+                                            else self._rate_limit_backoff)
+                        elif isinstance(wait, (int, float)):
+                            base_backoff = float(wait)
+                        else:
+                            base_backoff = self._provider_retry_backoff
+                        backoff = min(base_backoff, max(0.0, remaining_after))
                         if remaining_after > backoff:
                             retried = True
                             label = category or "timeout/connectivity"
@@ -351,6 +363,7 @@ class AssessmentAgent:
                         "status": getattr(exc, "status", None),
                         "category": category or ("transient_error" if transient else "provider_error"),
                         "detail": sanitize_text(getattr(exc, "detail", ""), 300),
+                        "retry_after_seconds": getattr(exc, "retry_after_seconds", None),
                         "retry_attempted": retried,
                         "attempts": 2 if retried else 1,
                         "timeout_seconds": round(last_timeout, 1),

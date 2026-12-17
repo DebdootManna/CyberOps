@@ -125,7 +125,8 @@ class HttpFailureClassificationTests(unittest.TestCase):
                 exc = ctx.exception
                 self.assertEqual(exc.category, category)
                 self.assertEqual(exc.status, code)
-                self.assertFalse(exc.transient)
+                # 429 is the one transient HTTP status (one bounded retry).
+                self.assertEqual(exc.transient, code == 429)
                 self.assertIn(str(code), str(exc))
                 self.assertEqual(exc.detail, f"upstream says {code}")
 
@@ -292,6 +293,7 @@ def build_agent(tmp, provider, *, duration=30):
     agent = AssessmentAgent(settings, registry, provider, progress=progress.append,
                             budget=budget, provider_verified=True)
     agent._provider_retry_backoff = 0.0
+    agent._rate_limit_backoff = 0.0
     return agent, progress
 
 
@@ -379,6 +381,55 @@ class StartupDiagnosticsTests(unittest.TestCase):
         with redirect_stdout(buffer):
             _announce_provider(provider, [{"id": "gpt-x"}])
         self.assertNotIn("routing combo", buffer.getvalue())
+
+
+class RateLimitRetryTests(unittest.TestCase):
+    def test_429_is_transient_with_parsed_retry_after(self):
+        opener = http_error_opener(429, {"error": {"message":
+            "Rate limit reached. Please try again in 36.3675s. (reset after 37s)"}})
+        with self.assertRaises(ProviderError) as ctx:
+            provider_with(opener).chat([{"role": "user", "content": "hi"}])
+        self.assertTrue(ctx.exception.transient)
+        self.assertEqual(ctx.exception.category, "rate_limited")
+        self.assertAlmostEqual(ctx.exception.retry_after_seconds, 36.3675)
+
+    def test_429_retry_after_header_takes_precedence(self):
+        opener = http_error_opener(429, {"error": {"message": "slow down"}},
+                                   headers={"Retry-After": "17"})
+        with self.assertRaises(ProviderError) as ctx:
+            provider_with(opener).chat([{"role": "user", "content": "hi"}])
+        self.assertEqual(ctx.exception.retry_after_seconds, 17.0)
+
+    def test_429_then_success_same_conversation(self):
+        err = ProviderError("HTTP 429: OmniRoute rate limit reached", status=429,
+                            category="rate_limited", transient=True,
+                            retry_after_seconds=0.0)
+        provider = ScriptedProvider([err, complete()])
+        with tempfile.TemporaryDirectory() as tmp, LabServer() as site:
+            agent, progress = build_agent(tmp, provider)
+            report = agent.run(site.url, ["127.0.0.1"], mode="quick",
+                               attester="test operator", attested=True,
+                               allow_private_lab=True)
+        self.assertTrue(report["executive_summary"]["agent_completed"])
+        self.assertEqual(provider.call_count, 2)
+        self.assertEqual(provider.snapshots[0], provider.snapshots[1])
+        self.assertTrue(any("rate_limited" in line and "retrying once" in line
+                            for line in progress))
+
+    def test_two_rate_limits_stop_after_one_retry(self):
+        err = ProviderError("HTTP 429: OmniRoute rate limit reached", status=429,
+                            category="rate_limited", transient=True,
+                            retry_after_seconds=0.0)
+        provider = ScriptedProvider([err, err])
+        with tempfile.TemporaryDirectory() as tmp, LabServer() as site:
+            agent, _progress = build_agent(tmp, provider, duration=300)
+            report = agent.run(site.url, ["127.0.0.1"], mode="quick",
+                               attester="test operator", attested=True,
+                               allow_private_lab=True)
+        self.assertEqual(provider.call_count, 2)
+        self.assertFalse(report["executive_summary"]["agent_completed"])
+        self.assertEqual(report["provider_failure"]["category"], "rate_limited")
+        self.assertEqual(report["provider_failure"]["attempts"], 2)
 
 
 class DiagnosticSanitizationTests(unittest.TestCase):

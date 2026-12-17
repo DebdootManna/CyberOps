@@ -79,6 +79,7 @@ def build_agent(tmp, provider, *, duration=30):
     agent = AssessmentAgent(settings, registry, provider, progress=progress.append,
                             budget=budget, provider_verified=True)
     agent._provider_retry_backoff = 0.0
+    agent._rate_limit_backoff = 0.0
     return agent, progress
 
 
@@ -159,7 +160,8 @@ class ProviderRetryTests(unittest.TestCase):
             self.assertTrue(chat_obs[0]["data"]["transient"])
 
     def test_permanent_statuses_not_retried(self):
-        for status in (429, 402, 403, 401):
+        # 429 is excluded: rate limiting is transient (one bounded retry).
+        for status in (402, 403, 401):
             with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp, LabServer() as site:
                 err = ProviderError(f"HTTP {status}: provider failure", status=status)
                 _a, provider, _p, report = run_agent([err], site.url, tmp)
@@ -196,7 +198,7 @@ class ProviderRetryTests(unittest.TestCase):
             OmniRouteProvider(settings, opener=timeout_opener).chat([{"role": "user", "content": "hi"}])
         self.assertTrue(ctx.exception.transient)
 
-        for code in (429, 402, 403):
+        for code in (402, 403):
             def http_opener(_req, timeout=None, code=code):
                 raise urllib.error.HTTPError("http://127.0.0.1:20128/v1/chat/completions",
                                              code, "err", {}, None)

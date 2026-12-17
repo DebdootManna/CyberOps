@@ -14,6 +14,7 @@ status failures stay permanent.
 from __future__ import annotations
 
 import json
+import re
 import socket
 import urllib.error
 import urllib.request
@@ -26,9 +27,11 @@ from ..sanitize import sanitize_diagnostic
 
 MAX_RESPONSE_BYTES = 1_000_000
 
-# HTTP status classes returned by OmniRoute (or its upstream) are permanent
-# for retry purposes: retrying the same request cannot fix authentication,
-# billing, permissions, or a rate limit. Only transport failures retry.
+# HTTP status classes returned by OmniRoute (or its upstream). Authentication,
+# billing, permission, and server failures are permanent for retry purposes:
+# retrying the same request cannot fix them. HTTP 429 is the exception: it is
+# transient once the provider's per-minute window resets (see
+# _retry_after_seconds), and the agent loop retries it exactly once.
 _HTTP_FAILURES: dict[int, tuple[str, str]] = {
     401: ("authentication_failed",
           "HTTP 401: authentication rejected the configured API key "
@@ -43,6 +46,39 @@ _HTTP_FAILURES: dict[int, tuple[str, str]] = {
           "HTTP 404: requested OmniRoute endpoint or model was not found"),
     429: ("rate_limited", "HTTP 429: OmniRoute rate limit reached"),
 }
+
+
+_RETRY_AFTER_RES = (
+    re.compile(r"try again in\s+([0-9]+(?:\.[0-9]+)?)\s*s", re.IGNORECASE),
+    re.compile(r"reset after\s+([0-9]+(?:\.[0-9]+)?)\s*s", re.IGNORECASE),
+    re.compile(r"cooling(?: down)? for\s+([0-9]+(?:\.[0-9]+)?)\s*s", re.IGNORECASE),
+    re.compile(r"retry after\s+([0-9]+(?:\.[0-9]+)?)\s*s", re.IGNORECASE),
+)
+
+
+def _retry_after_seconds(exc: urllib.error.HTTPError, detail: str) -> float | None:
+    """Provider-advertised rate-limit window, when one is stated.
+
+    Only the numeric Retry-After header is read (never credential headers),
+    plus bounded timing phrases in the sanitized upstream message.
+    """
+    headers = getattr(exc, "headers", None) or getattr(exc, "hdrs", None)
+    value = ""
+    try:
+        value = headers.get("Retry-After", "") if headers is not None else ""
+    except Exception:
+        value = ""
+    candidates: list[float] = []
+    if str(value).strip().isdigit():
+        candidates.append(float(value))
+    for pattern in _RETRY_AFTER_RES:
+        match = pattern.search(detail or "")
+        if match:
+            candidates.append(float(match.group(1)))
+            break
+    if not candidates:
+        return None
+    return max(0.0, min(candidates[0], 300.0))
 
 
 def _timeout_failure(timeout: float) -> ProviderError:
@@ -183,7 +219,11 @@ class OmniRouteProvider:
             except Exception:
                 pass
             raise ProviderError(reason, status=exc.code, category=category,
-                                detail=detail) from None
+                                detail=detail,
+                                transient=(exc.code == 429),
+                                retry_after_seconds=(
+                                    _retry_after_seconds(exc, detail)
+                                    if exc.code == 429 else None)) from None
         except urllib.error.URLError as exc:
             raise _transport_failure(exc.reason, timeout) from None
         except TimeoutError:
