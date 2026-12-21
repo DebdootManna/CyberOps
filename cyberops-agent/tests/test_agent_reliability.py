@@ -18,6 +18,7 @@ from contextlib import redirect_stderr
 from pathlib import Path
 
 from cyberops.agent.core import AssessmentAgent
+from cyberops.agent.core import ProgressEvent
 from cyberops.agent.lab import LabServer
 from cyberops.agent.webtools import AgentBudget
 from cyberops.config import Settings
@@ -62,6 +63,22 @@ class ScriptedProvider:
         if isinstance(item, Exception):
             raise item
         return item
+
+
+class ProgressEventTests(unittest.TestCase):
+    def test_structured_progress_event_is_sanitized_and_sink_failure_is_ignored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            agent, messages = build_agent(tmp, ScriptedProvider([]))
+            events = []
+            agent.event_sink = events.append
+            agent._emit("starting\nAuthorization: Bearer hidden")
+            self.assertEqual(len(events), 1)
+            self.assertIsInstance(events[0], ProgressEvent)
+            self.assertEqual(events[0].name, "agent_progress")
+            self.assertNotIn("Bearer hidden", events[0].detail)
+            self.assertIn("[AGENT PROGRESS]", messages[0])
+            agent.event_sink = lambda _event: (_ for _ in ()).throw(RuntimeError("sink down"))
+            agent._emit("still running")
 
 
 def build_agent(tmp, provider, *, duration=30):

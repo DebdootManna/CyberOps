@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from dataclasses import dataclass, field
 import hashlib
 import html
 import json
@@ -20,11 +21,25 @@ from ..models import Authorisation, EvidenceRecord
 from ..config import Settings
 from ..errors import CyberOpsError, ProviderError, ToolError, ValidationError
 from ..reporting.report import md_escape
-from ..sanitize import sanitize_text
+from ..sanitize import sanitize_text, sanitize_diagnostic
 from ..skills.registry import SkillRegistry
 from .webtools import (AgentBudget, WebsiteTools, WebTarget, _safe_display_url,
                        _validate_url, validate_target)
 from ..sanitize import redact_obj
+
+
+@dataclass(frozen=True)
+class ProgressEvent:
+    """Safe, structured lifecycle event; detail is sanitized before delivery."""
+
+    name: str
+    detail: str = ""
+    timestamp: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+
+
+def _render_progress_event(event: ProgressEvent) -> str:
+    suffix = f": {event.detail}" if event.detail else ""
+    return f"[{event.name.upper().replace('_', ' ')}]{suffix}"
 
 
 def _schema(name: str, description: str, properties: dict, required: list[str]) -> dict:
@@ -385,12 +400,14 @@ class AssessmentAgent:
 
     def __init__(self, settings: Settings, registry: SkillRegistry, provider,
                  *, progress: Callable[[str], None] | None = None,
+                 event_sink: Callable[[ProgressEvent], None] | None = None,
                  budget: AgentBudget | None = None, provider_verified: bool = False):
         self.settings = settings
         self.registry = registry
         self.provider = provider
         self.provider_verified = provider_verified
         self.progress = progress or (lambda message: print(message, flush=True))
+        self.event_sink = event_sink
         self.budget = (budget or AgentBudget()).clamp()
         # SEC-02: the configured redirect limit governs the active agent
         # path (Settings already clamps it to 0..5).
@@ -433,7 +450,15 @@ class AssessmentAgent:
         self._rate_limit_backoff = 60.0
 
     def _emit(self, text: str) -> None:
-        self.progress(sanitize_text(text, 512))
+        safe = sanitize_diagnostic(text, 512)
+        if self.event_sink is not None:
+            try:
+                self.event_sink(ProgressEvent("agent_progress", safe))
+            except Exception:
+                # Observability is best effort and must never alter assessment behavior.
+                pass
+        self.progress(_render_progress_event(ProgressEvent("agent_progress", safe))
+                      if self.event_sink is not None else safe)
 
     def _obs(self, tool: str, url: str, data: dict) -> dict:
         assert self.tools is not None

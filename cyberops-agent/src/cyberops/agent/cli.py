@@ -18,7 +18,7 @@ from ..launcher.lifecycle import LifecycleController, LifecycleError
 from ..models import ATTESTATION_STATEMENT
 from ..providers.omniroute import OmniRouteProvider
 from ..skills.registry import SkillRegistry
-from .core import AssessmentAgent, tool_schemas
+from .core import AssessmentAgent, ProgressEvent, _render_progress_event, tool_schemas
 from .webtools import AgentBudget
 
 
@@ -151,6 +151,31 @@ def _interactive(args) -> tuple[str, list[str], str, str, bool]:
     return target_url, scope, mode, attester, private
 
 
+def _is_tty() -> bool:
+    """Check if stdout is a terminal (for progress rendering)."""
+    import os
+    return sys.stdout.isatty()
+
+
+def render_progress_sink(event: ProgressEvent) -> None:
+    """Render a structured progress event to stdout in a readable format.
+
+    Best-effort: if stdout is not a terminal, still emit a compact line;
+    never raise so the assessment loop never blocks or alters behaviour.
+    """
+    try:
+        line = _render_progress_event(event)
+    except Exception:
+        line = f"[PROGRESS] {event.name}: {event.detail}" if event.detail else f"[PROGRESS] {event.name}"
+    if _is_tty():
+        # On a real terminal, print with a carriage return for in-place updates.
+        # On non-TTY (piped/redirected), print a regular line so output is
+        # machine-readable and not dominated by \r sequences.
+        print(f"\r{line}", end="", flush=True)
+    else:
+        print(line, flush=True)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="cyberops", description="Run the bounded OmniRoute web assessment agent.")
     parser.add_argument("--target", help="target URL (interactive prompt if omitted)")
@@ -185,9 +210,11 @@ def main(argv: list[str] | None = None) -> int:
             with LabServer() as lab:
                 print("Running the included vulnerable site on loopback only.")
                 budget.started_monotonic = time.monotonic()
+                sink = render_progress_sink
                 agent = AssessmentAgent(settings, registry, provider,
                                         budget=budget,
-                                        provider_verified=True)
+                                        provider_verified=True,
+                                        event_sink=sink)
                 report = agent.run(lab.url, ["127.0.0.1"], mode=args.mode or "standard",
                                    attester="CyberOps included loopback lab",
                                    attested=True, allow_private_lab=True)
@@ -202,8 +229,10 @@ def main(argv: list[str] | None = None) -> int:
             _announce_provider(provider, models)
             registry = SkillRegistry(settings.skills_path())
             registry.discover()
+            sink = render_progress_sink
             agent = AssessmentAgent(settings, registry, provider,
-                                    budget=budget, provider_verified=True)
+                                    budget=budget, provider_verified=True,
+                                    event_sink=sink)
             budget.started_monotonic = time.monotonic()
             report = agent.run(target_url, scope, mode=mode, attester=attester,
                                attested=True, allow_private_lab=private)
