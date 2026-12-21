@@ -11,8 +11,9 @@ calling is unavailable.
 Requirements: Python 3.11+, Docker Engine, the existing `omniroute/` Compose
 deployment, and an OmniRoute model configured to support function calls. The
 root `run.py` checks Docker, starts the existing Compose project only when it
-is absent, waits for health, authenticates, lists models, and sends a forced
-tool-call canary before contacting the target.
+is absent, waits for health, authenticates, lists models, sends a forced
+tool-call canary, and runs a representative free-choice planning probe with
+the full assessment tool schemas before contacting the target.
 
 ### Create the Python environment
 
@@ -39,6 +40,7 @@ overwrite an existing `.env` that contains your local settings.
 ```bash
 cp .env.example .env
 # Edit .env and set OMNIROUTE_BASE_URL, OMNIROUTE_MODEL, and OMNIROUTE_API_KEY.
+# Optional: OMNIROUTE_REASONING_EFFORT (default low; none/empty disables it).
 chmod 600 .env
 set -a; source .env; set +a
 python run.py

@@ -50,5 +50,8 @@
   4. Access the dashboard in your browser:
   http://127.0.0.1:20128
 
+  5. Run this in order to set the .env file
+    set -a; source .env; set +a
+
   All your configurations, provider accounts, and database records remain saved in the local data/ folder across
   restarts.

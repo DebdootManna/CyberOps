@@ -11,10 +11,12 @@ tests after their fixes; no test in the current suite is marked
 """
 
 import json
+import os
 import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from cyberops.config import Settings
 from cyberops.errors import ConfigError, ProviderError, ValidationError
@@ -300,6 +302,28 @@ class ConfigSecurityTests(unittest.TestCase):
             self.assertLessEqual(settings.tls_handshake_budget, 20)
             self.assertLessEqual(settings.http_max_redirects, 5)
             self.assertLessEqual(settings.ct_max_names, 500)
+
+    def test_reasoning_effort_defaults_low_and_can_be_configured_or_disabled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(self._load_with(tmp, {}).llm_reasoning_effort, "low")
+            self.assertEqual(
+                self._load_with(tmp, {"llm_reasoning_effort": "none"}).llm_reasoning_effort,
+                "none")
+            self.assertEqual(
+                self._load_with(tmp, {"llm_reasoning_effort": " "}).llm_reasoning_effort, "")
+        env = {"OMNIROUTE_REASONING_EFFORT": "LOW",
+               "CYBEROPS_LLM_REASONING_EFFORT": "medium"}
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, env):
+            # OMNIROUTE_* aliases follow the same precedence as base URL/model.
+            self.assertEqual(self._load_with(tmp, {}).llm_reasoning_effort, "low")
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(
+                os.environ, {"CYBEROPS_LLM_REASONING_EFFORT": " minimal "}, clear=True):
+            self.assertEqual(self._load_with(tmp, {}).llm_reasoning_effort, "minimal")
+
+    def test_invalid_reasoning_effort_raises_config_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ConfigError):
+                self._load_with(tmp, {"llm_reasoning_effort": "unbounded"})
 
 
 class ProviderUrlSecurityTests(unittest.TestCase):

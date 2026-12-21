@@ -204,6 +204,34 @@ def _coerce_count(value) -> int:
     return max(0, value)
 
 
+_COVERAGE_REMEDIATION = {
+    "homepage_fetched": "fetch the target homepage with http_request",
+    "robots_sitemap_inspected": "call inspect_robots_sitemap for robots.txt and sitemap.xml",
+    "tls_inspected": "call inspect_tls on the homepage origin",
+    "http_security_analysis": ("activate http-security-analysis, then call "
+                               "analyze_security_config with recorded homepage evidence_id"),
+    "model_directed_checks": "perform another successful model-directed check from recorded evidence",
+    "page_breadth": ("fetch more discovered same-origin links with http_request or call "
+                     "crawl_site with bounded max_depth/max_pages"),
+    "script_analysis": ("activate client-side-security-review, then call inspect_javascript "
+                        "on a discovered script URL"),
+    "api_review": "call inspect_openapi on the discovered OpenAPI URL",
+}
+
+
+def _coverage_remediation(verdict: dict) -> str:
+    unmet = set(verdict.get("unmet") or [])
+    parts: list[str] = []
+    for entry in _as_list(verdict.get("expectations")):
+        if not isinstance(entry, dict) or entry.get("id") not in unmet:
+            continue
+        identifier = str(entry.get("id", ""))
+        detail = str(entry.get("detail") or "").strip()
+        tip = _COVERAGE_REMEDIATION.get(identifier, "perform the missing justified check")
+        parts.append(f"{identifier}" + (f" ({detail})" if detail else "") + f": {tip}")
+    return "; ".join(parts) if parts else ", ".join(sorted(unmet))
+
+
 def evaluate_coverage(*, mode: str, https: bool, pages_fetched: int,
                       http_requests_used: int, iterations_used: int,
                       checks: set[str], model_actions: int, candidate_pages: int,
@@ -336,6 +364,11 @@ class AssessmentAgent:
         self._model_actions: list[str] = []
         self._stop_reason = ""
         self._model_notes: dict = {"summary": "", "limitations": []}
+        self._active_target: WebTarget | None = None
+        self._active_scope: set[str] = set()
+        self._active_mode: str = ""
+        self._coverage_refusals = 0
+        self._coverage_refusal_events: list[dict] = []
         self.audit: AuditLog | None = None
         self._audit_failed = False
         self._resolved_addresses: list[str] = []
@@ -475,8 +508,45 @@ class AssessmentAgent:
                               {"summary": str, "limitations": list})
                 if len(args["limitations"]) > 20 or any(not isinstance(x, str) for x in args["limitations"]):
                     raise ValidationError("completion limitations must be up to 20 strings")
-                self._model_notes = {"summary": sanitize_text(args["summary"], 1000),
-                                     "limitations": [sanitize_text(x, 300) for x in args["limitations"]]}
+                summary = sanitize_text(args["summary"], 1000)
+                limitations = [sanitize_text(x, 300) for x in args["limitations"]]
+                self._model_notes = {"summary": summary, "limitations": limitations}
+                # COV-03: in standard/comprehensive modes the model cannot end
+                # the loop while required coverage expectations are unmet.
+                # Refusals are bounded (two), then the loop stops honestly as
+                # incomplete; it never converts unmet coverage into success.
+                if (self._active_target is not None
+                        and self._active_mode in ("standard", "comprehensive")):
+                    verdict = self._coverage_verdict(
+                        self._active_target, self._active_scope, self._active_mode,
+                        completion_reason="coverage_incomplete",
+                        model_justification=bool(summary))
+                    if not verdict["completed"]:
+                        self._coverage_refusals += 1
+                        self._coverage_refusal_events.append({
+                            "event": "completion_refused",
+                            "iteration": self._iterations_used,
+                            "unmet": list(verdict["unmet"]),
+                            "required_met": f"{verdict['required_met']}/{verdict['required_total']}",
+                        })
+                        if self._coverage_refusals >= 2:
+                            self._stop_reason = "coverage_incomplete"
+                        return {
+                            "ok": False,
+                            "completion_refused": True,
+                            "coverage_unmet": list(verdict["unmet"]),
+                            "coverage_required_met": (
+                                f"{verdict['required_met']}/{verdict['required_total']}"),
+                            "error": {
+                                "type": "coverage_incomplete",
+                                "message": (
+                                    "Required coverage is not yet satisfied; completion was refused. "
+                                    "Unmet expectations: " + _coverage_remediation(verdict) + ". "
+                                    "Perform the missing justified read-only checks from recorded "
+                                    "evidence if safe and within budget, then call complete_assessment "
+                                    "again. If a check cannot be performed, explain why in limitations."),
+                            },
+                        }
                 self._completed = True
                 return {"completed": True, "evidence_records": len(self.tools.observations)}
             raise ValidationError(f"tool {name!r} is not registered")
@@ -525,6 +595,9 @@ class AssessmentAgent:
 
     def _run_loop(self, target: WebTarget, scope_hosts: set[str], mode: str) -> None:
         assert self.tools is not None
+        self._active_target = target
+        self._active_scope = set(scope_hosts)
+        self._active_mode = mode
         metadata = [{"name": item["name"], "description": item["description"]}
                     for item in self.registry.list_metadata()]
         context = {"target": {"origin": target.origin, "url": self.tools.observations[0]["url"],
@@ -544,7 +617,8 @@ class AssessmentAgent:
         schemas = tool_schemas()
         signatures: set[str] = set()
         while (self._iterations_used < self.budget.max_iterations
-               and not self._completed and not self._audit_failed):
+               and not self._completed and not self._audit_failed
+               and not self._stop_reason):
             remaining = self.budget.max_duration_seconds - (
                 time.monotonic() - self.budget.started_monotonic)
             if remaining <= 0:
@@ -610,6 +684,12 @@ class AssessmentAgent:
                         "elapsed_seconds": round(time.monotonic() - turn_started, 2),
                         "served_models": list(self._served_models[-5:]),
                     }
+                    request_diag = getattr(self.provider, "last_request_diagnostics", None)
+                    if isinstance(request_diag, dict):
+                        for key in ("message_count", "tool_count", "reasoning_effort",
+                                    "request_bytes"):
+                            if key in request_diag:
+                                failure[key] = request_diag[key]
                     item = self._obs("omniroute_chat", self.tools.target.url, failure)
                     self._provider_failure = {**failure, "evidence_id": item["id"]}
                     self._stop_reason = "provider_failure"
@@ -701,10 +781,51 @@ class AssessmentAgent:
                 messages.append({"role": "tool", "tool_call_id": call_id,
                                  "name": name or "invalid_call",
                                  "content": self._model_tool_content(result)})
-                if self._completed or self._audit_failed:
+                if self._completed or self._audit_failed or self._stop_reason:
                     break
         if not self._completed:
             self._emit("Agent loop stopped at a safe stopping condition or configured budget.")
+
+    def _coverage_verdict(self, target: WebTarget, scope_hosts: set[str], mode: str, *,
+                          completion_reason: str = "",
+                          model_justification: bool = False) -> dict:
+        """Compute the application-side coverage verdict from recorded evidence.
+
+        Used both by the completion gate during the loop and by the final
+        report so the decision to accept/reject completion matches the report.
+        """
+        assert self.tools is not None
+        page_map = self.tools.pages if isinstance(self.tools.pages, dict) else {}
+        scripts: set[str] = set()
+        for page in page_map.values():
+            if isinstance(page, dict):
+                scripts.update(x for x in _as_list(page.get("script_urls")) if isinstance(x, str))
+        api_routes: list[dict] = []
+        for item in self.tools.observations:
+            if item.get("tool") == "inspect_openapi":
+                data = item.get("data") if isinstance(item.get("data"), dict) else {}
+                api_routes.extend(x for x in _as_list(data.get("routes")) if isinstance(x, dict))
+        checks = {item.get("tool") for item in self.tools.observations}
+        inventory = _build_url_inventory(
+            page_map, self.tools.observations, target=target,
+            allowed_hosts=set(scope_hosts) if scope_hosts else set(),
+            allow_private_lab=self.tools.allow_private_lab)
+        candidate_pages = len({
+            entry["url"]
+            for key in ("discovered_links", "sitemap_urls")
+            for entry in inventory[key] if _is_page_candidate(entry["url"])
+        })
+        elapsed = time.monotonic() - self.budget.started_monotonic
+        return evaluate_coverage(
+            mode=mode, https=target.scheme == "https", pages_fetched=len(page_map),
+            http_requests_used=self.budget.http_requests_used,
+            iterations_used=self._iterations_used, checks=checks,
+            model_actions=len(set(self._model_actions)), candidate_pages=candidate_pages,
+            scripts=len(scripts), api_routes=len(api_routes),
+            skills_activated=len(self.activated), elapsed_seconds=elapsed,
+            model_justification=model_justification,
+            provider_failure=bool(self._provider_error), audit_failure=self._audit_failed,
+            completion_reason=completion_reason)
 
     def _report(self, target: WebTarget, scope: list[str], mode: str) -> dict:
         assert self.tools is not None
@@ -771,7 +892,11 @@ class AssessmentAgent:
             "Only the exact authorized host and original scheme/port origin were fetched; external dependencies were not contacted.",
         ]
         if not self._completed:
-            unsupported.append("The model did not call complete_assessment before the loop stopped.")
+            if self._coverage_refusal_events:
+                unsupported.append(
+                    "Completion was refused because required coverage expectations remained unmet.")
+            else:
+                unsupported.append("The model did not call complete_assessment before the loop stopped.")
         if self._provider_error:
             category = self._provider_failure.get("category", "")
             unsupported.append(
@@ -853,17 +978,15 @@ class AssessmentAgent:
         # recorded evidence observations are never mutated.
         model_notes = redact_obj(dict(self._model_notes), self.settings.redaction_terms) \
             if self.settings.redaction_terms else self._model_notes
-        completion_message = model_notes.get("summary", "") if self._completed else ""
-        coverage = evaluate_coverage(
-            mode=mode, https=target.scheme == "https", pages_fetched=len(page_map),
-            http_requests_used=self.budget.http_requests_used,
-            iterations_used=self._iterations_used, checks=checks,
-            model_actions=len(set(self._model_actions)), candidate_pages=candidate_pages,
-            scripts=len(scripts), api_routes=len(api_routes),
-            skills_activated=len(self.activated), elapsed_seconds=elapsed,
-            model_justification=bool(completion_message),
-            provider_failure=bool(self._provider_error), audit_failure=self._audit_failed,
-            completion_reason=completion_reason)
+        # A refused completion is still surfaced as the model's submitted
+        # summary/justification for transparency; `agent_completed` and
+        # `coverage_completed` remain False.
+        completion_attempted = self._completed or bool(self._coverage_refusal_events)
+        completion_message = model_notes.get("summary", "") if completion_attempted else ""
+        coverage = self._coverage_verdict(
+            target, set(scope), mode,
+            completion_reason=completion_reason,
+            model_justification=bool(completion_message))
         budget_usage = {
             "iterations_used": self._iterations_used,
             "iterations_budget": self.budget.max_iterations,
@@ -887,6 +1010,8 @@ class AssessmentAgent:
             "coverage_unmet": coverage["unmet"],
             "coverage_expectations": coverage["expectations"],
             "coverage_basis": coverage["basis"],
+            "coverage_refusals": self._coverage_refusals,
+            "coverage_refusal_events": list(self._coverage_refusal_events),
             "budget_usage": budget_usage,
             "stopped_with_budget_remaining": (
                 self._iterations_used < self.budget.max_iterations

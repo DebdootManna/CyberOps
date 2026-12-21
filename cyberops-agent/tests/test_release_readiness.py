@@ -322,7 +322,7 @@ class CliExitCodeTests(unittest.TestCase):
             def __init__(self, settings):
                 pass
 
-            def connect_and_verify(self):
+            def connect_and_verify(self, planning_tools=None):
                 return [{"id": "test-model"}]
 
         class FakeRegistry:

@@ -160,8 +160,9 @@ class ProviderRetryTests(unittest.TestCase):
             self.assertTrue(chat_obs[0]["data"]["transient"])
 
     def test_permanent_statuses_not_retried(self):
-        # 429 is excluded: rate limiting is transient (one bounded retry).
-        for status in (402, 403, 401):
+        # 429 and 502/503/504 are excluded: availability failures are transient
+        # (one bounded retry); other status failures remain permanent.
+        for status in (500, 402, 403, 401):
             with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp, LabServer() as site:
                 err = ProviderError(f"HTTP {status}: provider failure", status=status)
                 _a, provider, _p, report = run_agent([err], site.url, tmp)

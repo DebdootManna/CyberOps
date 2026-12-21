@@ -115,7 +115,11 @@ def run_agent(script, site_url, tmp, *, mode="comprehensive", **kwargs):
 
 class CoverageCompletionTests(unittest.TestCase):
     def test_comprehensive_minimal_completion_is_not_coverage_complete(self):
-        """Acceptance criterion: 1 page / 50 budget / 5 turns is not complete."""
+        """Acceptance criterion: 1 page / 50 budget / 5 turns is not complete.
+
+        COV-03: the completion gate refuses premature completion, allows one
+        corrective retry, and then stops honestly as coverage_incomplete.
+        """
         script = [
             tc("c1", "activate_skill", {"skill_id": "website-recon", "reason": "recon"}),
             lambda m: tc("c2", "http_request", {"url": target_url(m), "reason": "refresh homepage"}),
@@ -123,15 +127,18 @@ class CoverageCompletionTests(unittest.TestCase):
             lambda m: tc("c4", "analyze_security_config",
                          {"evidence_id": homepage_evidence_id(m), "reason": "deterministic analysis"}),
             complete("Only the homepage was fetched; no further checks were justified."),
+            complete("Only the homepage was fetched; no further checks were justified."),
         ]
         with tempfile.TemporaryDirectory() as tmp, LabServer() as site:
             _a, provider, _p, report = run_agent(script, site.url, tmp)
             markdown = Path(report["report_paths"]["markdown"]).read_text()
             html_report = Path(report["report_paths"]["html"]).read_text()
 
-        self.assertTrue(report["executive_summary"]["agent_completed"])
-        self.assertEqual(report["completion"]["reason"], "model_completed")
-        self.assertEqual(provider.call_count, 5)
+        self.assertFalse(report["executive_summary"]["agent_completed"])
+        self.assertEqual(report["completion"]["reason"], "coverage_incomplete")
+        self.assertEqual(provider.call_count, 6)
+        self.assertEqual(report["completion"]["coverage_refusals"], 2)
+        self.assertEqual(len(report["completion"]["coverage_refusal_events"]), 2)
         self.assertFalse(report["completion"]["coverage_completed"])
         self.assertFalse(report["executive_summary"]["coverage_completed"])
         self.assertNotEqual(report["completion"]["coverage_status"], "complete")
@@ -140,7 +147,9 @@ class CoverageCompletionTests(unittest.TestCase):
         self.assertEqual(report["completion"]["completion_message"],
                          "Only the homepage was fetched; no further checks were justified.")
         self.assertTrue(report["completion"]["model_justification_provided"])
-        for text, reason in ((markdown, "model\\_completed"), (html_report, "model_completed")):
+        self.assertTrue(any("Completion was refused" in x
+                            for x in report["unsupported_checks"]))
+        for text, reason in ((markdown, "coverage\\_incomplete"), (html_report, "coverage_incomplete")):
             self.assertIn(report["completion"]["coverage_status"], text)
             self.assertIn(reason, text)
         self.assertIn("Verified fetched pages", markdown)
@@ -153,6 +162,55 @@ class CoverageCompletionTests(unittest.TestCase):
         self.assertEqual(homepage["http_status"], 200)
         self.assertTrue(homepage["evidence_ids"])
         self.assertTrue(report["attack_surface"]["url_inventory"]["discovered_links"])
+
+    def test_refused_completion_then_remediation_is_accepted(self):
+        observed = {}
+
+        def after_refusal(messages):
+            last = next(m for m in reversed(messages) if m.get("role") == "tool")
+            observed["refusal_result"] = json.loads(last["content"])
+            return tc("c2", "activate_skill", {"skill_id": "website-recon", "reason": "recon"})
+
+        script = [
+            complete("Premature completion before model-directed checks."),
+            after_refusal,
+            lambda m: tc("c3", "crawl_site", {"start_url": target_url(m), "max_depth": 2,
+                                              "max_pages": 10, "reason": "follow same-origin links"}),
+            tc("c4", "activate_skill", {"skill_id": "http-security-analysis", "reason": "headers"}),
+            lambda m: tc("c5", "analyze_security_config",
+                         {"evidence_id": homepage_evidence_id(m), "reason": "deterministic analysis"}),
+            tc("c6", "activate_skill", {"skill_id": "client-side-security-review", "reason": "scripts"}),
+            lambda m: tc("c7", "inspect_javascript",
+                         {"url": first_script_url(m), "reason": "static script review"}),
+            complete("Remediated missing coverage and completed."),
+        ]
+        with tempfile.TemporaryDirectory() as tmp, LabServer() as site:
+            _a, provider, _prog, report = run_agent(script, site.url, tmp)
+
+        refusal = observed["refusal_result"]
+        self.assertTrue(refusal.get("completion_refused"))
+        self.assertEqual(refusal.get("error", {}).get("type"), "coverage_incomplete")
+        self.assertIn("page_breadth", refusal["error"]["message"])
+        self.assertIn("crawl_site", refusal["error"]["message"])
+        self.assertTrue(refusal.get("coverage_unmet"))
+        self.assertTrue(report["executive_summary"]["agent_completed"])
+        self.assertEqual(report["completion"]["reason"], "model_completed")
+        self.assertEqual(report["completion"]["coverage_refusals"], 1)
+        self.assertEqual(report["completion"]["coverage_status"], "complete")
+        self.assertTrue(report["completion"]["coverage_completed"])
+        self.assertEqual(report["completion"]["coverage_unmet"], [])
+        self.assertEqual(provider.call_count, 8)
+
+    def test_standard_mode_also_enforces_coverage_completion(self):
+        with tempfile.TemporaryDirectory() as tmp, LabServer() as site:
+            _a, provider, _prog, report = run_agent(
+                [complete(), complete()], site.url, tmp, mode="standard")
+        self.assertFalse(report["executive_summary"]["agent_completed"])
+        self.assertEqual(report["completion"]["reason"], "coverage_incomplete")
+        self.assertEqual(report["completion"]["coverage_refusals"], 2)
+        self.assertEqual(provider.call_count, 2)
+        self.assertFalse(report["completion"]["coverage_completed"])
+
 
     def test_comprehensive_meaningful_coverage_is_complete(self):
         script = [
@@ -213,9 +271,14 @@ class CoverageCompletionTests(unittest.TestCase):
     def test_early_completion_justification_is_preserved_but_not_trusted(self):
         summary = "The target is a single static page; no further checks are justified."
         with tempfile.TemporaryDirectory() as tmp, LabServer() as site:
-            _a, _p, _prog, report = run_agent([complete(summary)], site.url, tmp)
-        self.assertTrue(report["executive_summary"]["agent_completed"])
+            _a, _p, _prog, report = run_agent(
+                [complete(summary), complete(summary)], site.url, tmp)
+        self.assertFalse(report["executive_summary"]["agent_completed"])
+        self.assertEqual(report["completion"]["reason"], "coverage_incomplete")
+        self.assertEqual(report["completion"]["coverage_refusals"], 2)
+        self.assertEqual(len(report["completion"]["coverage_refusal_events"]), 2)
         self.assertEqual(report["completion"]["completion_message"], summary)
+        self.assertEqual(report["agent_summary"]["text"], summary)
         self.assertTrue(report["completion"]["model_justification_provided"])
         # The model's justification is recorded, but does not make coverage complete.
         self.assertNotEqual(report["completion"]["coverage_status"], "complete")

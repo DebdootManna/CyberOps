@@ -11,6 +11,7 @@ from .errors import ConfigError
 from .sanitize import sanitize_header_value
 
 _TRUE = {"1", "true", "yes", "on"}
+REASONING_EFFORT_VALUES = {"", "none", "minimal", "low", "medium", "high", "xhigh", "max"}
 
 
 @dataclass
@@ -28,6 +29,11 @@ class Settings:
     omniroute_base_url: str = "http://127.0.0.1:20128/v1"
     llm_model: str = ""
     llm_api_key: str = ""  # env-only; never from config files
+    # OpenAI-compatible reasoning hint forwarded to OmniRoute. Tool selection
+    # with many schemas otherwise lets reasoning models spend unbounded hidden
+    # reasoning before emitting a tool call (observed as a 90s client timeout).
+    # "low" keeps hidden reasoning bounded; an empty string disables the hint.
+    llm_reasoning_effort: str = "low"
     allow_private_lab_targets: bool = False
     skills_dir: str = "skills"
     # Evidence lifecycle (v0.2): 0 = retention disabled (keep indefinitely).
@@ -68,6 +74,8 @@ class Settings:
             "OMNIROUTE_BASE_URL": ("omniroute_base_url", str),
             "OMNIROUTE_MODEL": ("llm_model", str),
             "OMNIROUTE_API_KEY": ("llm_api_key", str),
+            "CYBEROPS_LLM_REASONING_EFFORT": ("llm_reasoning_effort", str),
+            "OMNIROUTE_REASONING_EFFORT": ("llm_reasoning_effort", str),
         }
         if "CYBEROPS_REDACTION_TERMS" in os.environ:
             s.redaction_terms = [t.strip() for t in os.environ["CYBEROPS_REDACTION_TERMS"].split(",") if t.strip()]
@@ -98,6 +106,12 @@ class Settings:
         # V-02: User-Agent is interpolated into HTTP requests — single-line it.
         s.user_agent = sanitize_header_value(s.user_agent) or \
             "CyberOps (+local-assessment; authorised-targets-only)"
+        effort = s.llm_reasoning_effort if isinstance(s.llm_reasoning_effort, str) else ""
+        effort = effort.strip().lower()
+        if effort not in REASONING_EFFORT_VALUES:
+            raise ConfigError(
+                "llm_reasoning_effort must be one of: " + ", ".join(sorted(REASONING_EFFORT_VALUES)))
+        s.llm_reasoning_effort = effort
         s.evidence_retention_days = max(0, int(s.evidence_retention_days))
         if not isinstance(s.redaction_terms, list):
             s.redaction_terms = []

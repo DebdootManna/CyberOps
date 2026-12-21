@@ -9,6 +9,7 @@
   "evidence_dir": "data/evidence",
   "audit_log": "data/audit.jsonl",
   "llm_provider": "omniroute",
+  "llm_reasoning_effort": "low",
   "allow_private_lab_targets": false,
   "skills_dir": "skills",
   "evidence_retention_days": 0,

@@ -18,7 +18,7 @@ from ..launcher.lifecycle import LifecycleController, LifecycleError
 from ..models import ATTESTATION_STATEMENT
 from ..providers.omniroute import OmniRouteProvider
 from ..skills.registry import SkillRegistry
-from .core import AssessmentAgent
+from .core import AssessmentAgent, tool_schemas
 from .webtools import AgentBudget
 
 
@@ -178,7 +178,7 @@ def main(argv: list[str] | None = None) -> int:
             provider = OmniRouteProvider(settings)
             budget = _mode_budget(args.mode or "standard", args)
             ensure_omniroute()
-            models = provider.connect_and_verify()
+            models = provider.connect_and_verify(planning_tools=tool_schemas())
             _announce_provider(provider, models)
             registry = SkillRegistry(settings.skills_path())
             registry.discover()
@@ -198,7 +198,7 @@ def main(argv: list[str] | None = None) -> int:
             provider = OmniRouteProvider(settings)
             budget = _mode_budget(mode, args)
             ensure_omniroute()
-            models = provider.connect_and_verify()
+            models = provider.connect_and_verify(planning_tools=tool_schemas())
             _announce_provider(provider, models)
             registry = SkillRegistry(settings.skills_path())
             registry.discover()

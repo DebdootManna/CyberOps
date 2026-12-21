@@ -19,9 +19,12 @@ python3 run.py
 
 The CLI checks Docker and the existing Compose deployment, confirms
 OmniRoute health, authenticates, verifies the configured model is advertised,
-and proves function calling before target contact. It refuses to continue if
-the gateway, credentials, model, or tool-call canary fails. There is no
-production mock fallback.
+proves function calling, and runs a representative planning probe with the
+full tool schema set before target contact. It refuses to continue if the
+gateway, credentials, model, or either readiness probe fails. There is no
+production mock fallback. Requests forward a bounded `reasoning_effort`
+(default `low`) so free tool selection cannot spend unbounded hidden
+reasoning; set `OMNIROUTE_REASONING_EFFORT` to `none` or empty to disable it.
 
 For the included local-only target, run `python3 run.py --lab`. This starts a
 temporary loopback HTTPS site and still uses real OmniRoute inference. Tests
@@ -66,6 +69,10 @@ Canonical environment variables:
 - `OMNIROUTE_BASE_URL` (default `http://127.0.0.1:20128/v1`)
 - `OMNIROUTE_API_KEY` (required, environment only)
 - `OMNIROUTE_MODEL` (required, exact ID from authenticated `/v1/models`)
+- `OMNIROUTE_REASONING_EFFORT` (optional, default `low`; `none` or empty
+  disables forwarding the OpenAI-compatible `reasoning_effort` hint)
+- `CYBEROPS_LLM_REASONING_EFFORT` (optional alias; `OMNIROUTE_*` takes
+  precedence when both are set)
 
 Optional `CYBEROPS_*` aliases are retained for compatibility. Runtime data is
 under `data/`; it includes reports, evidence JSON, and append-only audit JSONL.
@@ -80,7 +87,7 @@ Run from this directory:
 PYTHONPATH=src ../.venv/bin/python -m unittest discover -s tests -v
 ```
 
-Current result: **263 tests, 262 passing, 1 skipped, 0 failures.** (The skip
+Current result: **277 tests, 276 passing, 1 skipped, 0 failures.** (The skip
 is a pre-existing optional-dependency skip.) No test makes an external
 assessment request or requires real OmniRoute credentials; model responses
 in tests are scripted fakes and targets are ephemeral loopback servers.

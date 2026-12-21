@@ -24,7 +24,7 @@ class _ScriptedProvider:
         self._responses = list(responses)
         self.calls: list[list[dict]] = []
 
-    def connect_and_verify(self):
+    def connect_and_verify(self, planning_tools=None):
         return [{"id": self.model}]
 
     def chat(self, messages, tools=None, tool_choice="auto", timeout=45.0):
