@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import html
 import json
+import re
 import secrets
 import time
 from datetime import datetime, timezone
@@ -80,6 +82,42 @@ def _is_page_candidate(url: str) -> bool:
     except ValueError:
         return False
     return not path.endswith(_ASSET_SUFFIXES)
+
+
+# COV-04: only genuine assessment/check tools count as model-directed checks.
+# Skill reads, potential-finding bookkeeping, and completion are deliberately
+# excluded so a model cannot satisfy coverage without performing a check.
+_MODEL_CHECK_TOOLS = frozenset({
+    "crawl_site", "http_request", "lookup_dns", "inspect_tls",
+    "inspect_robots_sitemap", "inspect_javascript", "inspect_openapi",
+    "analyze_security_config",
+})
+_NON_CHECK_TOOLS = frozenset({
+    "read_skill_resource", "record_potential_finding", "complete_assessment",
+    "activate_skill",
+})
+
+# A public OpenAPI/Swagger document fetched by an ordinary GET still implies
+# that API review is required; fetching it is not itself an API analysis.
+_API_SPEC_PATH_RE = re.compile(r"(?:^|/)(?:openapi|swagger|api[-_]?docs)(?:$|[.\-_/])", re.I)
+
+
+def _fetched_api_spec(item: dict) -> bool:
+    """True when an HTTP observation records a fetched API specification."""
+    if not isinstance(item, dict) or item.get("tool") not in ("http_request", "crawl_page"):
+        return False
+    data = item.get("data") if isinstance(item.get("data"), dict) else {}
+    if data.get("status") != 200:
+        return False
+    try:
+        path = urlsplit(str(item.get("url", ""))).path.lower()
+    except ValueError:
+        return False
+    if not _API_SPEC_PATH_RE.search(path):
+        return False
+    content_type = str(data.get("content_type", "")).lower()
+    return ("json" in content_type or "yaml" in content_type or "yml" in content_type
+            or not content_type)
 
 
 def _as_list(value) -> list:
@@ -210,12 +248,15 @@ _COVERAGE_REMEDIATION = {
     "tls_inspected": "call inspect_tls on the homepage origin",
     "http_security_analysis": ("activate http-security-analysis, then call "
                                "analyze_security_config with recorded homepage evidence_id"),
-    "model_directed_checks": "perform another successful model-directed check from recorded evidence",
+    "model_directed_checks": ("perform another genuine assessment check (http_request, crawl_site, "
+                              "lookup_dns, inspect_tls, inspect_robots_sitemap, inspect_javascript, "
+                              "inspect_openapi, analyze_security_config)"),
     "page_breadth": ("fetch more discovered same-origin links with http_request or call "
                      "crawl_site with bounded max_depth/max_pages"),
     "script_analysis": ("activate client-side-security-review, then call inspect_javascript "
                         "on a discovered script URL"),
-    "api_review": "call inspect_openapi on the discovered OpenAPI URL",
+    "api_review": ("activate api-security-review and call inspect_openapi to analyse the "
+                   "discovered OpenAPI document; merely fetching it is not API review"),
 }
 
 
@@ -238,7 +279,8 @@ def evaluate_coverage(*, mode: str, https: bool, pages_fetched: int,
                       scripts: int, api_routes: int, skills_activated: int,
                       elapsed_seconds: float, model_justification: bool,
                       provider_failure: bool, audit_failure: bool,
-                      completion_reason: str = "") -> dict:
+                      completion_reason: str = "", api_spec_detected: bool = False,
+                      api_spec_analyzed: bool = False) -> dict:
     """Application-side coverage verdict; the model cannot declare this itself.
 
     Expectations scale with mode and with what the target actually exposed:
@@ -286,8 +328,13 @@ def evaluate_coverage(*, mode: str, https: bool, pages_fetched: int,
                f"{pages_fetched} fetched; floor {floor} from {candidate_pages} unverified page candidate(s)")
         if scripts:
             expect("script_analysis", comprehensive, "inspect_javascript" in checks)
-        if api_routes:
-            expect("api_review", comprehensive, "inspect_openapi" in checks)
+        if api_routes or api_spec_detected:
+            # COV-04: a plain HTTP fetch of an OpenAPI document only raises the
+            # expectation. Credit requires actual analysis via inspect_openapi.
+            expect("api_review", comprehensive, api_spec_analyzed,
+                   (f"{api_routes} API route(s) documented" if api_routes else
+                    "OpenAPI document fetched but not analysed")
+                   + ("; fetched via HTTP" if api_spec_detected else ""))
     required = [entry for entry in expectations if entry["required"]]
     met = [entry for entry in required if entry["satisfied"]]
     if provider_failure or audit_failure:
@@ -308,7 +355,9 @@ def evaluate_coverage(*, mode: str, https: bool, pages_fetched: int,
                       "iterations_used": iterations_used,
                       "model_actions": model_actions,
                       "candidate_pages": candidate_pages, "scripts": scripts,
-                      "api_routes": api_routes, "skills_activated": skills_activated,
+                      "api_routes": api_routes, "api_spec_detected": bool(api_spec_detected),
+                      "api_spec_analyzed": bool(api_spec_analyzed),
+                      "skills_activated": skills_activated,
                       "checks": sorted(checks),
                       "completion_reason": completion_reason if isinstance(completion_reason, str) else "",
                       "elapsed_seconds": round(elapsed_seconds, 2)}}
@@ -770,7 +819,11 @@ class AssessmentAgent:
                                 succeeded = not (isinstance(result, dict) and result.get("ok") is False)
                                 if succeeded and not is_activation:
                                     signatures.add(signature)
-                                    self._model_actions.append(name)
+                                    # COV-04: only genuine assessment checks
+                                    # satisfy model_directed_checks. Bookkeeping
+                                    # tools must not inflate coverage.
+                                    if name in _MODEL_CHECK_TOOLS and name not in _NON_CHECK_TOOLS:
+                                        self._model_actions.append(name)
                                 if self.audit is not None and not self.audit.record(
                                         "agent_tool_finished", assessment_id=self._assessment_id,
                                         tool=name, success=succeeded):
@@ -801,10 +854,16 @@ class AssessmentAgent:
             if isinstance(page, dict):
                 scripts.update(x for x in _as_list(page.get("script_urls")) if isinstance(x, str))
         api_routes: list[dict] = []
+        api_spec_detected = False
+        api_spec_analyzed = False
         for item in self.tools.observations:
             if item.get("tool") == "inspect_openapi":
                 data = item.get("data") if isinstance(item.get("data"), dict) else {}
                 api_routes.extend(x for x in _as_list(data.get("routes")) if isinstance(x, dict))
+                if data.get("found") is not False and isinstance(data.get("routes"), list):
+                    api_spec_analyzed = True
+            elif _fetched_api_spec(item):
+                api_spec_detected = True
         checks = {item.get("tool") for item in self.tools.observations}
         inventory = _build_url_inventory(
             page_map, self.tools.observations, target=target,
@@ -825,14 +884,16 @@ class AssessmentAgent:
             skills_activated=len(self.activated), elapsed_seconds=elapsed,
             model_justification=model_justification,
             provider_failure=bool(self._provider_error), audit_failure=self._audit_failed,
-            completion_reason=completion_reason)
+            completion_reason=completion_reason,
+            api_spec_detected=api_spec_detected, api_spec_analyzed=api_spec_analyzed)
 
     def _report(self, target: WebTarget, scope: list[str], mode: str) -> dict:
         assert self.tools is not None
         findings = self.tools.all_findings()
-        # EVID-02: configured redaction terms apply to report content too.
-        # redact_obj returns copies, so recorded evidence (and its hash
-        # semantics) are never mutated.
+        # EVID-02/EVID-03: work on an independent deep copy of the findings.
+        # Provenance backfill below must never reach back into a dictionary
+        # that was recorded as evidence and already hashed.
+        findings = copy.deepcopy(findings)
         if self.settings.redaction_terms:
             findings = redact_obj(findings, self.settings.redaction_terms)
         # PROV-01: backfill provenance for any finding source that predates

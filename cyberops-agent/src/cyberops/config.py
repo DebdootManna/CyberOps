@@ -11,7 +11,27 @@ from .errors import ConfigError
 from .sanitize import sanitize_header_value
 
 _TRUE = {"1", "true", "yes", "on"}
+# ``none`` is accepted as a compatibility synonym for disabling the hint; it
+# normalises to the empty string so no ``reasoning_effort`` field is forwarded.
 REASONING_EFFORT_VALUES = {"", "none", "minimal", "low", "medium", "high", "xhigh", "max"}
+_REASONING_EFFORT_DISABLED = {"", "none"}
+
+
+def normalize_reasoning_effort(value) -> str:
+    """Validate and normalise the OpenAI-compatible reasoning hint.
+
+    Non-string values are rejected (never silently treated as disabled),
+    unsupported strings raise ConfigError, and ``none``/empty become ``""``
+    so callers omit the field entirely.
+    """
+    if not isinstance(value, str):
+        raise ConfigError(
+            "llm_reasoning_effort must be a string, got " + type(value).__name__)
+    effort = value.strip().lower()
+    if effort not in REASONING_EFFORT_VALUES:
+        raise ConfigError(
+            "llm_reasoning_effort must be one of: " + ", ".join(sorted(REASONING_EFFORT_VALUES)))
+    return "" if effort in _REASONING_EFFORT_DISABLED else effort
 
 
 @dataclass
@@ -106,12 +126,7 @@ class Settings:
         # V-02: User-Agent is interpolated into HTTP requests — single-line it.
         s.user_agent = sanitize_header_value(s.user_agent) or \
             "CyberOps (+local-assessment; authorised-targets-only)"
-        effort = s.llm_reasoning_effort if isinstance(s.llm_reasoning_effort, str) else ""
-        effort = effort.strip().lower()
-        if effort not in REASONING_EFFORT_VALUES:
-            raise ConfigError(
-                "llm_reasoning_effort must be one of: " + ", ".join(sorted(REASONING_EFFORT_VALUES)))
-        s.llm_reasoning_effort = effort
+        s.llm_reasoning_effort = normalize_reasoning_effort(s.llm_reasoning_effort)
         s.evidence_retention_days = max(0, int(s.evidence_retention_days))
         if not isinstance(s.redaction_terms, list):
             s.redaction_terms = []

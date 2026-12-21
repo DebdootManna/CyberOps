@@ -52,6 +52,46 @@ def canonical_sha256(payload: Any) -> str:
     return hashlib.sha256(blob).hexdigest()
 
 
+def observation_sha256(observation: Any) -> str:
+    """Independently recompute one recorded observation's canonical hash.
+
+    Mirrors ``WebsiteTools._record`` exactly: the hash covers the complete
+    observation dict with only its own ``sha256`` field excluded, using stable
+    ASCII-preserving JSON encoding. Keeping the formula here lets a consumer
+    verify a stored observation from its own bytes without trusting the agent.
+    """
+    if not isinstance(observation, dict):
+        raise TypeError("observation must be a dict")
+    payload = {k: v for k, v in observation.items() if k != "sha256"}
+    blob = json.dumps(payload, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()
+
+
+def verify_observation_hashes(observations: Any) -> list[str]:
+    """Return the IDs whose stored hash does not match their stored bytes.
+
+    An empty result means every observation is independently verifiable.
+    Malformed entries are reported (never silently skipped) so a consumer
+    cannot mistake a broken evidence file for a verified one.
+    """
+    mismatches: list[str] = []
+    if not isinstance(observations, (list, tuple)):
+        # An empty result must mean "verified", so malformed input is never
+        # silently reported as valid.
+        return ["<malformed: observations is not a list>"]
+    for item in observations:
+        identifier = str(item.get("id", "<unknown>")) if isinstance(item, dict) else "<non-dict>"
+        try:
+            expected = observation_sha256(item)
+        except (TypeError, ValueError):
+            mismatches.append(identifier)
+            continue
+        if not isinstance(item, dict) or item.get("sha256") != expected:
+            mismatches.append(identifier)
+    return mismatches
+
+
 @dataclass
 class Authorisation:
     """Recorded attestation. Chat text alone is never sufficient (§1.1)."""

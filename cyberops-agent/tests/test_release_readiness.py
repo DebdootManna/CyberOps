@@ -151,6 +151,10 @@ class ProvenanceAndReportParityTests(unittest.TestCase):
                 "impact": "Potential session exposure if attributes are missing.",
                 "explanation": "Observed cookie attributes merit follow-up.",
                 "remediation": "Tighten cookie attributes.", "reason": "interpret observed evidence"}),
+            # COV-04: the crawl discovers the lab's OpenAPI document, so
+            # comprehensive mode requires an actual API review.
+            tc("c9", "activate_skill", {"skill_id": "api-security-review", "reason": "API docs"}),
+            tc("c10", "inspect_openapi", {"reason": "analyse the discovered OpenAPI document"}),
             complete("Bounded read-only checks completed."),
         ]
 

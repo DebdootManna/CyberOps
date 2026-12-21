@@ -278,6 +278,10 @@ class ProviderRequestConstructionTests(unittest.TestCase):
         payload = json.loads(requests[0].data.decode("utf-8"))
         self.assertNotIn("reasoning_effort", payload)
         self.assertIsNone(provider.last_request_diagnostics["reasoning_effort"])
+        none_provider = provider_with(opener, effort="none")
+        none_provider.chat([{"role": "user", "content": "hi"}])
+        self.assertNotIn("reasoning_effort", json.loads(requests[1].data.decode("utf-8")))
+        self.assertEqual(none_provider.reasoning_effort, "")
 
     def test_explicit_override_does_not_mutate_provider_default(self):
         requests = []
@@ -289,7 +293,8 @@ class ProviderRequestConstructionTests(unittest.TestCase):
         provider = provider_with(opener, effort="low")
         provider.chat([{"role": "user", "content": "hi"}], reasoning_effort="none")
         provider.chat([{"role": "user", "content": "again"}])
-        self.assertEqual(json.loads(requests[0].data)["reasoning_effort"], "none")
+        # "none" disables the hint for that request only; the default survives.
+        self.assertNotIn("reasoning_effort", json.loads(requests[0].data))
         self.assertEqual(json.loads(requests[1].data)["reasoning_effort"], "low")
 
 
@@ -327,6 +332,40 @@ class PlanningReadinessProbeTests(unittest.TestCase):
         self.assertGreater(len(requests[2].data), 8000)
         self.assertIn("initial_reconnaissance", planning_body["messages"][1]["content"])
         self.assertNotIn("test-only-key", json.dumps(planning_body))
+        # Probes stay target-free and bounded: synthetic host, no credentials,
+        # forced choice only during readiness (live planning uses auto).
+        self.assertIn("example.invalid", planning_body["messages"][1]["content"])
+        self.assertNotIn("127.0.0.1", json.dumps(planning_body))
+        self.assertEqual(len(requests), 3)  # models, canary, one bounded probe
+
+    def test_planning_probe_rejects_schema_invalid_arguments(self):
+        bad_args = [
+            '{"skill_id":"website-recon"}',  # missing required reason
+            '{"skill_id":5,"reason":"recon"}',  # wrong type
+            '{"skill_id":"website-recon","reason":"recon","extra":true}',  # undeclared
+        ]
+        for arguments in bad_args:
+            with self.subTest(arguments=arguments):
+                response = FakeResponse({"choices": [{"message": {"tool_calls": [{
+                    "id": "x", "type": "function", "function": {
+                        "name": "activate_skill", "arguments": arguments}}]}}]})
+                provider = provider_with(self._opener([], response))
+                with self.assertRaises(ProviderError) as ctx:
+                    provider.connect_and_verify(planning_tools=tool_schemas())
+                self.assertEqual(ctx.exception.category, "tool_call_protocol_error")
+                self.assertIn("declared schema", str(ctx.exception))
+
+    def test_valid_declared_call_passes_schema_validation(self):
+        response = FakeResponse({"choices": [{"message": {"tool_calls": [{
+            "id": "x", "type": "function", "function": {
+                "name": "record_potential_finding",
+                "arguments": json.dumps({
+                    "title": "Potential issue", "severity": "Low", "confidence": "low",
+                    "evidence_ids": ["obs-0001"], "skill_id": "website-recon",
+                    "impact": "Limited", "explanation": "Based on evidence", "remediation": "Fix",
+                    "reason": "record finding"})}}]}}]})
+        provider = provider_with(self._opener([], response))
+        provider.connect_and_verify(planning_tools=tool_schemas())
 
     def test_planning_probe_returns_declared_tool_call_validation_failures(self):
         bad_responses = [
@@ -368,6 +407,153 @@ class PlanningReadinessProbeTests(unittest.TestCase):
         self.assertTrue(ctx.exception.transient)
         self.assertEqual(ctx.exception.category, "client_timeout")
         self.assertIn("planning readiness probe failed", str(ctx.exception))
+
+
+class ToolArgumentSchemaTests(unittest.TestCase):
+    def test_required_types_allowed_properties_enums_and_arrays(self):
+        parameters = {"type": "object", "additionalProperties": False,
+                      "properties": {
+                          "name": {"type": "string"},
+                          "count": {"type": "integer", "minimum": 1},
+                          "severity": {"type": "string", "enum": ["Low", "High"]},
+                          "ids": {"type": "array", "items": {"type": "string"},
+                                  "minItems": 1, "maxItems": 2},
+                          "flag": {"type": "boolean"}},
+                      "required": ["name", "count", "severity", "ids", "flag"]}
+        valid = {"name": "n", "count": 2, "severity": "Low", "ids": ["a"], "flag": True}
+        self.assertTrue(OmniRouteProvider._valid_tool_arguments(valid, parameters))
+        for bad in (
+            {k: v for k, v in valid.items() if k != "flag"},
+            {**valid, "count": True},
+            {**valid, "severity": "Critical"},
+            {**valid, "ids": []},
+            {**valid, "extra": 1},
+            {**valid, "ids": [1]},
+        ):
+            with self.subTest(bad=bad):
+                self.assertFalse(OmniRouteProvider._valid_tool_arguments(bad, parameters))
+
+
+class UnsupportedReasoningEffortTests(unittest.TestCase):
+    def test_provider_rejection_is_transparent_permanent_and_not_silently_dropped(self):
+        requests = []
+
+        def opener(request, timeout=None):
+            requests.append(request)
+            if request.method == "GET":
+                return FakeResponse({"data": [{"id": "test-model"}]})
+            raise urllib.error.HTTPError(
+                CHAT_URL, 400, "error", {},
+                io.BytesIO(b'{"error":{"message":"unknown parameter reasoning_effort"}}'))
+
+        provider = provider_with(opener)
+        with self.assertRaises(ProviderError) as ctx:
+            provider.connect_and_verify()
+        self.assertEqual(ctx.exception.category, "unsupported_reasoning_effort")
+        self.assertFalse(ctx.exception.transient)
+        self.assertEqual(ctx.exception.status, 400)
+        self.assertIn("OMNIROUTE_REASONING_EFFORT=none", str(ctx.exception))
+        self.assertEqual(len(requests), 2)  # models + one canary, no retry/switch
+        # The hint was still sent; nothing was silently removed after the error.
+        self.assertEqual(json.loads(requests[1].data)["reasoning_effort"], "low")
+
+class ReadinessRetryTests(unittest.TestCase):
+    """Transient readiness failures get exactly one bounded retry; others none."""
+
+    @staticmethod
+    def _opener(failures, requests, planning_response=None):
+        def http_503():
+            return urllib.error.HTTPError(
+                CHAT_URL, 503, "error", {},
+                io.BytesIO(b'{"error":{"message":"upstream temporarily unavailable"}}'))
+
+        def http_401():
+            return urllib.error.HTTPError(
+                CHAT_URL, 401, "error", {},
+                io.BytesIO(b'{"error":{"message":"bad credentials"}}'))
+
+        def opener(request, timeout=None):
+            requests.append((request, timeout))
+            if request.method == "GET":
+                if failures.get("models", 0) > 0:
+                    failures["models"] -= 1
+                    raise http_401() if failures.get("models_status") == 401 else http_503()
+                return FakeResponse({"data": [{"id": "test-model"}]})
+            body = json.loads(request.data.decode("utf-8"))
+            if isinstance(body.get("tool_choice"), dict):
+                if failures.get("canary", 0) > 0:
+                    failures["canary"] -= 1
+                    raise http_503()
+                return FakeResponse({"choices": [{"message": {"tool_calls": [{
+                    "id": "ready", "type": "function", "function": {
+                        "name": "cyberops_readiness_probe",
+                        "arguments": '{"ready":true}'}}]}}]})
+            if failures.get("planning", 0) > 0:
+                failures["planning"] -= 1
+                raise TimeoutError("planning hung")
+            if planning_response is not None:
+                return planning_response
+            return FakeResponse({"choices": [{"message": {"tool_calls": [{
+                "id": "plan", "type": "function", "function": {
+                    "name": "activate_skill",
+                    "arguments": '{"skill_id":"website-recon","reason":"recon"}'}}]}}]})
+        return opener
+
+    def test_model_discovery_retries_transient_503_once(self):
+        requests = []
+        provider = provider_with(self._opener({"models": 1}, requests))
+        models = provider.connect_and_verify()
+        self.assertEqual([item["id"] for item in models], ["test-model"])
+        self.assertEqual([r.method for r, _ in requests], ["GET", "GET", "POST"])
+
+    def test_canary_retries_transient_503_once_with_same_request(self):
+        requests = []
+        provider = provider_with(self._opener({"canary": 1}, requests))
+        provider.connect_and_verify()
+        posts = [r for r, _ in requests if r.method == "POST"]
+        self.assertEqual(len(posts), 2)
+        self.assertEqual(posts[0].data, posts[1].data)
+        self.assertEqual(posts[0].full_url, posts[1].full_url)
+
+    def test_planning_probe_retries_timeout_once_with_same_conversation(self):
+        requests = []
+        provider = provider_with(self._opener({"planning": 1}, requests))
+        provider.connect_and_verify(planning_tools=tool_schemas())
+        posts = [r for r, _ in requests if r.method == "POST"]
+        self.assertEqual(len(posts), 3)  # one canary plus two planning attempts
+        planning = [r for r in posts
+                    if json.loads(r.data.decode("utf-8")).get("tool_choice") == "required"]
+        self.assertEqual(len(planning), 2)
+        self.assertEqual(planning[0].data, planning[1].data)
+        self.assertEqual([t for _, t in requests], [20.0, 30.0, 30.0, 30.0])
+
+    def test_two_transient_failures_stop_after_exactly_one_retry(self):
+        requests = []
+        provider = provider_with(self._opener({"models": 2}, requests))
+        with self.assertRaises(ProviderError) as ctx:
+            provider.connect_and_verify()
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(ctx.exception.category, "upstream_unavailable")
+        self.assertIn("one bounded retry", str(ctx.exception))
+
+    def test_permanent_auth_error_is_not_retried(self):
+        requests = []
+        failures = {"models": 1, "models_status": 401}
+        provider = provider_with(self._opener(failures, requests))
+        with self.assertRaises(ProviderError) as ctx:
+            provider.connect_and_verify()
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(ctx.exception.category, "authentication_failed")
+        self.assertFalse(ctx.exception.transient)
+
+    def test_invalid_planning_call_is_not_retried(self):
+        requests = []
+        bad = FakeResponse({"choices": [{"message": {"content": "text only"}}]})
+        provider = provider_with(self._opener({}, requests, planning_response=bad))
+        with self.assertRaises(ProviderError) as ctx:
+            provider.connect_and_verify(planning_tools=tool_schemas())
+        self.assertEqual(len(requests), 3)  # models, canary, one planning call
+        self.assertEqual(ctx.exception.category, "tool_call_protocol_error")
 
 
 class ReadinessThenInferenceFailureTests(unittest.TestCase):

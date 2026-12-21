@@ -8,7 +8,7 @@ authorization headers are sent. HTML and JavaScript are parsed as data only.
 
 from __future__ import annotations
 
-import hashlib
+import copy
 import http.client
 import ipaddress
 import json
@@ -26,6 +26,7 @@ from urllib.parse import parse_qsl, quote, unquote, urljoin, urlsplit, urlunspli
 
 from .. import __version__
 from ..errors import ToolError, ValidationError
+from ..models import observation_sha256
 from ..sanitize import redact_obj, sanitize_header_value, sanitize_text
 from ..validation.target import _is_blocked_ip
 
@@ -348,14 +349,25 @@ class WebsiteTools:
         self.budget.check_time()
         self._last_request_at = time.monotonic()
 
-    def _record(self, tool: str, url: str, data: dict) -> dict:
+    def _record(self, tool: str, url: str, data: dict,
+                *, finalize=None) -> dict:
+        """Record one observation and hash it exactly once, after content is final.
+
+        EVID-03: ``data`` is snapshotted with a deep copy so a caller mutating
+        its own dictionary afterwards cannot change the recorded bytes and
+        invalidate the hash. ``finalize`` (when supplied) may enrich the
+        recorded copy using the already-assigned evidence id *before* hashing;
+        this is the only supported way to add derived fields to a record.
+        """
         self._obs_seq += 1
-        data = redact_obj(data, self.redaction_terms) if self.redaction_terms else data
+        stored = copy.deepcopy(data)
+        stored = redact_obj(stored, self.redaction_terms) if self.redaction_terms else stored
         item = {"id": f"obs-{self._obs_seq:04d}", "tool": tool,
                 "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "url": _safe_display_url(url), "data": data}
-        item["sha256"] = hashlib.sha256(json.dumps(item, sort_keys=True, separators=(",", ":"),
-                                                   ensure_ascii=False).encode()).hexdigest()
+                "url": _safe_display_url(url), "data": stored}
+        if finalize is not None:
+            finalize(item)
+        item["sha256"] = observation_sha256(item)
         self.observations.append(item)
         self.progress(f"Evidence {item['id']} recorded for {tool}.")
         return item
@@ -1067,8 +1079,17 @@ class WebsiteTools:
             findings_out.append(row)
         result = {"evidence_id": evidence_id, "checks": checks, "findings": findings_out,
                   "cookie_values_recorded": False}
-        obs = self._record("analyze_security_config", item["url"], result)
-        result["evidence_id_analysis"] = obs["id"]
+
+        def _finalize_analysis(record: dict) -> None:
+            # The analysis id is part of the evidence content, so it must be
+            # present *before* the observation is hashed.
+            record["data"]["evidence_id_analysis"] = record["id"]
+
+        obs = self._record("analyze_security_config", item["url"], result,
+                           finalize=_finalize_analysis)
+        # Mirror the recorded field into the model-facing result only; the
+        # recorded evidence dictionary is never mutated after hashing.
+        result["evidence_id_analysis"] = obs["data"]["evidence_id_analysis"]
         self.progress(f"Deterministic HTTP analysis recorded {len(findings_out)} observations.")
         return result
 

@@ -13,7 +13,9 @@ authentication, billing, permission, and other server failures stay permanent.
 
 Requests forward the configured reasoning-effort hint (bounded by default) so
 free tool selection across many schemas cannot spend unbounded hidden
-reasoning before emitting the next action; an empty setting disables the hint.
+reasoning before emitting the next action; ``none`` or an empty setting
+disables the field entirely. Unsupported or non-string values fail
+configuration validation instead of silently disabling the hint.
 """
 
 from __future__ import annotations
@@ -21,17 +23,21 @@ from __future__ import annotations
 import json
 import re
 import socket
+import time
 import urllib.error
 import urllib.request
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlsplit
 
-from ..config import Settings
+from ..config import Settings, normalize_reasoning_effort
 from ..errors import ProviderError
 from ..sanitize import sanitize_diagnostic
 
 MAX_RESPONSE_BYTES = 1_000_000
-_REASONING_EFFORTS = {"", "none", "minimal", "low", "medium", "high", "xhigh", "max"}
+# Readiness happens before target contact and has no assessment-wide deadline;
+# a provider-advertised retry window is therefore capped so a single retry can
+# never block startup indefinitely. The operation's own timeout still applies.
+_READINESS_RETRY_BACKOFF_CAP = 2.0
 
 # HTTP status classes returned by OmniRoute (or its upstream). Authentication,
 # billing, permission, and permanent server failures are not retryable:
@@ -118,9 +124,8 @@ class OmniRouteProvider:
         self.base_url = settings.omniroute_base_url.rstrip("/")
         self.model = (settings.llm_model or "").strip()
         self.api_key = settings.llm_api_key or ""
-        effort = getattr(settings, "llm_reasoning_effort", "") or ""
-        effort = effort.strip().lower() if isinstance(effort, str) else ""
-        self.reasoning_effort = effort if effort in _REASONING_EFFORTS else ""
+        self.reasoning_effort = normalize_reasoning_effort(
+            getattr(settings, "llm_reasoning_effort", ""))
         self._selected_model_metadata: dict[str, str] = {}
         # Last upstream model reported by OmniRoute for a chat completion.
         # With routing combos ("auto") this can differ on every request.
@@ -160,6 +165,42 @@ class OmniRouteProvider:
             raise ProviderError("OMNIROUTE_API_KEY is not set; refusing unauthenticated inference")
         if not self.model:
             raise ProviderError("OMNIROUTE_MODEL is not set; refusing to guess a model")
+
+    @staticmethod
+    def _retry_transient(operation: Callable[[], Any], label: str) -> Any:
+        """Run one readiness operation, retrying a transient failure once only.
+
+        Only failures explicitly classified transient (HTTP 429/502/503/504
+        and supported timeout/connectivity failures) are retried. Permanent
+        authentication, permission, configuration, and request errors are
+        re-raised unchanged. The callable is re-invoked with the identical
+        request/conversation, so no state is silently rewritten between
+        attempts; a second failure is surfaced as a permanent readiness error
+        after exactly one retry.
+        """
+        try:
+            return operation()
+        except ProviderError as first:
+            if not getattr(first, "transient", False):
+                raise
+            wait = getattr(first, "retry_after_seconds", None)
+            backoff = float(wait) if isinstance(wait, (int, float)) else 0.0
+            backoff = max(0.0, min(backoff, _READINESS_RETRY_BACKOFF_CAP))
+            if backoff > 0:
+                time.sleep(backoff)
+            try:
+                return operation()
+            except ProviderError as second:
+                raise ProviderError(
+                    f"{label} failed after one bounded retry: {second}",
+                    # Keep the underlying classification for diagnostics; the
+                    # bounded retry itself guarantees no further attempt here.
+                    transient=getattr(second, "transient", False),
+                    status=getattr(second, "status", None),
+                    category=getattr(second, "category", "") or "provider_error",
+                    detail=getattr(second, "detail", ""),
+                    retry_after_seconds=getattr(second, "retry_after_seconds", None),
+                ) from None
 
     @staticmethod
     def _http_error_detail(exc: urllib.error.HTTPError) -> str:
@@ -215,8 +256,18 @@ class OmniRouteProvider:
                     raise ProviderError("OmniRoute returned invalid JSON",
                                         category="invalid_response") from None
         except urllib.error.HTTPError as exc:
+            detail = self._http_error_detail(exc)
             category, reason = _HTTP_FAILURES.get(exc.code, ("", ""))
             transient = exc.code == 429
+            # A provider that does not support the OpenAI-compatible hint must
+            # fail transparently with an actionable message. Never silently
+            # drop the hint, switch providers, or retry a permanent request
+            # error: the operator chooses ``none`` explicitly.
+            if exc.code in (400, 422) and "reasoning_effort" in detail.lower():
+                category = "unsupported_reasoning_effort"
+                reason = (f"HTTP {exc.code}: OmniRoute rejected the reasoning_effort hint; "
+                          "set OMNIROUTE_REASONING_EFFORT=none to omit it")
+                transient = False
             if not category:
                 if exc.code in (502, 503, 504):
                     # Upstream capacity/availability failures are genuinely
@@ -232,7 +283,6 @@ class OmniRouteProvider:
                 else:
                     category = "http_error"
                     reason = f"OmniRoute returned HTTP {exc.code}"
-            detail = self._http_error_detail(exc)
             try:
                 exc.close()
             except Exception:
@@ -291,9 +341,7 @@ class OmniRouteProvider:
             payload["tools"] = tools
             payload["tool_choice"] = tool_choice
         effort = self.reasoning_effort if reasoning_effort is None else reasoning_effort
-        effort = effort.strip().lower() if isinstance(effort, str) else ""
-        if effort not in _REASONING_EFFORTS:
-            effort = ""
+        effort = normalize_reasoning_effort(effort)
         if effort:
             payload["reasoning_effort"] = effort
         # Bounded, content-free diagnostics for the failure record.
@@ -391,11 +439,96 @@ class OmniRouteProvider:
                 json.dumps(context, ensure_ascii=False))},
         ]
 
-    @staticmethod
-    def _valid_tool_call(message: dict, tool_names: set[str]) -> bool:
+    _JSON_TYPES = {
+        "string": str, "integer": int, "number": (int, float), "boolean": bool,
+        "array": list, "object": dict, "null": type(None),
+    }
+    _MAX_SCHEMA_DEPTH = 4
+
+    @classmethod
+    def _argument_matches_schema(cls, value: Any, spec: dict, depth: int) -> bool:
+        if depth > cls._MAX_SCHEMA_DEPTH or not isinstance(spec, dict):
+            return False
+        expected = spec.get("type")
+        if isinstance(expected, str):
+            python_type = cls._JSON_TYPES.get(expected)
+            if python_type is not None and not isinstance(value, python_type):
+                return False
+            # bool is an int subclass but is never a valid integer/number here.
+            if expected in ("integer", "number") and isinstance(value, bool):
+                return False
+        if "enum" in spec:
+            enum = spec["enum"]
+            if not isinstance(enum, list) or value not in enum:
+                return False
+        if expected == "integer" and isinstance(value, int) and not isinstance(value, bool):
+            if isinstance(spec.get("minimum"), (int, float)) and value < spec["minimum"]:
+                return False
+        if expected == "array" and isinstance(value, list):
+            if isinstance(spec.get("minItems"), int) and len(value) < spec["minItems"]:
+                return False
+            if isinstance(spec.get("maxItems"), int) and len(value) > spec["maxItems"]:
+                return False
+            items = spec.get("items")
+            if isinstance(items, dict):
+                return all(cls._argument_matches_schema(entry, items, depth + 1) for entry in value)
+        if expected == "object" and isinstance(value, dict):
+            return cls._valid_tool_arguments(value, spec, depth + 1)
+        return True
+
+    @classmethod
+    def _valid_tool_arguments(cls, arguments: Any, parameters: Any,
+                              depth: int = 0) -> bool:
+        """Validate tool arguments against a declared JSON schema.
+
+        Checks required fields, scalar/container types, enum values, array
+        bounds and (with ``additionalProperties: false``) undeclared fields.
+        Recursion is bounded so a hostile schema cannot stall readiness.
+        """
+        if depth > cls._MAX_SCHEMA_DEPTH or not isinstance(parameters, dict):
+            return False
+        if parameters.get("type", "object") != "object" or not isinstance(arguments, dict):
+            return False
+        properties = parameters.get("properties")
+        properties = properties if isinstance(properties, dict) else {}
+        required = parameters.get("required")
+        required = required if isinstance(required, (list, tuple)) else []
+        if any(not isinstance(key, str) or key not in arguments for key in required):
+            return False
+        if parameters.get("additionalProperties") is False:
+            if any(key not in properties for key in arguments):
+                return False
+        for key, value in arguments.items():
+            spec = properties.get(key)
+            if spec is None:
+                if parameters.get("additionalProperties") is False:
+                    return False
+                continue
+            if not isinstance(spec, dict) or not cls._argument_matches_schema(value, spec, depth):
+                return False
+        return True
+
+    @classmethod
+    def _valid_tool_call(cls, message: dict, tool_names: set[str],
+                         tools: list[dict] | None = None) -> bool:
+        """Validate a readiness reply against declared tool names and schemas.
+
+        ``tool_choice='required'`` during readiness forces a call but does not
+        guarantee well-formed arguments; the live loop uses ``tool_choice='auto'``
+        and enforces the same argument contract through its dispatch. Both
+        paths are therefore checked against the declared schema shape here.
+        """
         calls = message.get("tool_calls")
         if not isinstance(calls, list) or not calls:
             return False
+        schemas: dict[str, Any] = {}
+        if isinstance(tools, list):
+            for tool in tools:
+                if not isinstance(tool, dict):
+                    continue
+                function = tool.get("function")
+                if isinstance(function, dict) and isinstance(function.get("name"), str):
+                    schemas[function["name"]] = function.get("parameters")
         for call in calls:
             if not isinstance(call, dict):
                 return False
@@ -410,31 +543,47 @@ class OmniRouteProvider:
                     return False
             if not isinstance(arguments, dict):
                 return False
+            if function["name"] in schemas and not cls._valid_tool_arguments(
+                    arguments, schemas[function["name"]]):
+                return False
         return True
 
     def _verify_planning(self, planning_tools: list[dict]) -> None:
-        """Prove free tool selection over the real schemas before target contact."""
+        """Prove free tool selection over the real schemas before target contact.
+
+        The probe uses ``tool_choice='required'`` so a call is forced; the live
+        planning loop uses ``tool_choice='auto'``. A forced call only proves the
+        model *can* emit a tool call, not that it will choose one voluntarily
+        under live context, so this remains a bounded readiness signal rather
+        than a guarantee. Both paths are validated against the same declared
+        schemas: the probe here, and the agent's strict dispatch during live
+        planning.
+        """
         tool_names = {str((t.get("function") or {}).get("name", ""))
                       for t in planning_tools if isinstance(t, dict)}
         tool_names.discard("")
         if not tool_names:
             raise ProviderError("planning readiness probe requires tool schemas",
                                 category="tool_call_protocol_error")
-        try:
-            message = self.chat(
-                self._planning_probe_messages(planning_tools),
-                tools=planning_tools, tool_choice="required", timeout=30.0,
-                reasoning_effort=self.reasoning_effort)
-        except ProviderError as exc:
+        def _probe() -> dict:
+            try:
+                return self.chat(
+                    self._planning_probe_messages(planning_tools),
+                    tools=planning_tools, tool_choice="required", timeout=30.0,
+                    reasoning_effort=self.reasoning_effort)
+            except ProviderError as exc:
+                raise ProviderError(
+                    f"planning readiness probe failed: {exc}",
+                    transient=exc.transient, status=exc.status,
+                    category=exc.category or "provider_error",
+                    detail=exc.detail,
+                    retry_after_seconds=exc.retry_after_seconds) from None
+
+        message = self._retry_transient(_probe, "planning readiness probe")
+        if not self._valid_tool_call(message, tool_names, planning_tools):
             raise ProviderError(
-                f"planning readiness probe failed: {exc}",
-                transient=exc.transient, status=exc.status,
-                category=exc.category or "provider_error",
-                detail=exc.detail,
-                retry_after_seconds=exc.retry_after_seconds) from None
-        if not self._valid_tool_call(message, tool_names):
-            raise ProviderError(
-                "planning readiness probe did not return a valid declared tool call",
+                "planning readiness probe did not return a valid declared tool call "
+                "matching the declared schema",
                 category="tool_call_protocol_error")
 
     def connect_and_verify(self, planning_tools: list[dict] | None = None) -> list[dict]:
@@ -445,7 +594,7 @@ class OmniRouteProvider:
         setting the assessment loop will use.
         """
         self._require_config()
-        models = self.list_models()
+        models = self._retry_transient(self.list_models, "model discovery")
         ids = [item["id"] for item in models]
         if self.model not in ids:
             raise ProviderError("configured OMNIROUTE_MODEL is not present in authenticated /v1/models",
@@ -457,15 +606,20 @@ class OmniRouteProvider:
             if isinstance(selected.get(key), (str, int, float))
         }
         probe_name = "cyberops_readiness_probe"
-        message = self.chat(
-            [{"role": "system", "content": "Call the required function with exactly {\"ready\":true}."},
-             {"role": "user", "content": "Use the readiness function now."}],
-            tools=[{"type": "function", "function": {
-                "name": probe_name, "description": "Return readiness confirmation.",
-                "parameters": {"type": "object", "properties": {"ready": {"type": "boolean"}},
-                               "required": ["ready"], "additionalProperties": False}}}],
-            tool_choice={"type": "function", "function": {"name": probe_name}},
-            timeout=30.0, reasoning_effort=self.reasoning_effort,
+        canary_messages = [
+            {"role": "system", "content": "Call the required function with exactly {\"ready\":true}."},
+            {"role": "user", "content": "Use the readiness function now."},
+        ]
+        canary_tools = [{"type": "function", "function": {
+            "name": probe_name, "description": "Return readiness confirmation.",
+            "parameters": {"type": "object", "properties": {"ready": {"type": "boolean"}},
+                           "required": ["ready"], "additionalProperties": False}}}]
+        message = self._retry_transient(
+            lambda: self.chat(
+                canary_messages, tools=canary_tools,
+                tool_choice={"type": "function", "function": {"name": probe_name}},
+                timeout=30.0, reasoning_effort=self.reasoning_effort),
+            "forced tool-call canary",
         )
         calls = message.get("tool_calls")
         probe_calls = [call for call in calls if isinstance(call, dict)
@@ -478,7 +632,9 @@ class OmniRouteProvider:
                 parsed = json.loads(arguments) if isinstance(arguments, str) else None
             except json.JSONDecodeError:
                 continue
-            if isinstance(parsed, dict) and parsed.get("ready") is True:
+            if (isinstance(parsed, dict) and parsed.get("ready") is True
+                    and self._valid_tool_arguments(
+                        parsed, canary_tools[0]["function"]["parameters"])):
                 valid_probe = True
                 break
         if not valid_probe:

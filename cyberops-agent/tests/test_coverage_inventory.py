@@ -182,6 +182,8 @@ class CoverageCompletionTests(unittest.TestCase):
             tc("c6", "activate_skill", {"skill_id": "client-side-security-review", "reason": "scripts"}),
             lambda m: tc("c7", "inspect_javascript",
                          {"url": first_script_url(m), "reason": "static script review"}),
+            tc("c8", "activate_skill", {"skill_id": "api-security-review", "reason": "API docs"}),
+            tc("c9", "inspect_openapi", {"reason": "analyse the discovered OpenAPI document"}),
             complete("Remediated missing coverage and completed."),
         ]
         with tempfile.TemporaryDirectory() as tmp, LabServer() as site:
@@ -199,7 +201,7 @@ class CoverageCompletionTests(unittest.TestCase):
         self.assertEqual(report["completion"]["coverage_status"], "complete")
         self.assertTrue(report["completion"]["coverage_completed"])
         self.assertEqual(report["completion"]["coverage_unmet"], [])
-        self.assertEqual(provider.call_count, 8)
+        self.assertEqual(provider.call_count, 10)
 
     def test_standard_mode_also_enforces_coverage_completion(self):
         with tempfile.TemporaryDirectory() as tmp, LabServer() as site:
@@ -223,7 +225,9 @@ class CoverageCompletionTests(unittest.TestCase):
             tc("c5", "activate_skill", {"skill_id": "client-side-security-review", "reason": "scripts"}),
             lambda m: tc("c6", "inspect_javascript",
                          {"url": first_script_url(m), "reason": "static script review"}),
-            complete("Crawled multiple pages, analysed headers, and inspected a script."),
+            tc("c7", "activate_skill", {"skill_id": "api-security-review", "reason": "API docs"}),
+            tc("c8", "inspect_openapi", {"reason": "analyse the discovered OpenAPI document"}),
+            complete("Crawled multiple pages, analysed headers, a script, and API docs."),
         ]
         with tempfile.TemporaryDirectory() as tmp, LabServer() as site:
             _a, _p, _prog, report = run_agent(script, site.url, tmp)

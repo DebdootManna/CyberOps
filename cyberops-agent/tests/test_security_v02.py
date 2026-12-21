@@ -308,13 +308,14 @@ class ConfigSecurityTests(unittest.TestCase):
             self.assertEqual(self._load_with(tmp, {}).llm_reasoning_effort, "low")
             self.assertEqual(
                 self._load_with(tmp, {"llm_reasoning_effort": "none"}).llm_reasoning_effort,
-                "none")
+                "")
             self.assertEqual(
                 self._load_with(tmp, {"llm_reasoning_effort": " "}).llm_reasoning_effort, "")
         env = {"OMNIROUTE_REASONING_EFFORT": "LOW",
                "CYBEROPS_LLM_REASONING_EFFORT": "medium"}
-        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, env):
-            # OMNIROUTE_* aliases follow the same precedence as base URL/model.
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, env, clear=True):
+            # Hermetic: no ambient CYBEROPS_*/OMNIROUTE_* values may influence
+            # the result. OMNIROUTE_* takes precedence over the alias.
             self.assertEqual(self._load_with(tmp, {}).llm_reasoning_effort, "low")
         with tempfile.TemporaryDirectory() as tmp, patch.dict(
                 os.environ, {"CYBEROPS_LLM_REASONING_EFFORT": " minimal "}, clear=True):
@@ -322,8 +323,30 @@ class ConfigSecurityTests(unittest.TestCase):
 
     def test_invalid_reasoning_effort_raises_config_error(self):
         with tempfile.TemporaryDirectory() as tmp:
-            with self.assertRaises(ConfigError):
-                self._load_with(tmp, {"llm_reasoning_effort": "unbounded"})
+            for value in ("unbounded", "NONE-ISH", "  high low  "):
+                with self.subTest(value=value), self.assertRaises(ConfigError):
+                    self._load_with(tmp, {"llm_reasoning_effort": value})
+
+    def test_non_string_reasoning_effort_is_rejected_not_disabled(self):
+        # P6: null/numeric/boolean/list values must fail config validation
+        # rather than silently removing the timeout-protection hint.
+        for value in (None, 0, 1, 3.5, False, True, [], {}):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaises(ConfigError):
+                    self._load_with(tmp, {"llm_reasoning_effort": value})
+
+    def test_non_string_reasoning_effort_rejected_by_provider_too(self):
+        # Direct Settings construction (bypassing Settings.load) is still a
+        # configuration error at the provider boundary.
+        from cyberops.errors import ProviderError
+        from cyberops.providers.omniroute import OmniRouteProvider
+        for value in (None, 0, False):
+            with self.subTest(value=value):
+                settings = Settings(omniroute_base_url="http://127.0.0.1:20128/v1",
+                                    llm_model="model", llm_api_key="test-only-key",
+                                    llm_reasoning_effort=value)
+                with self.assertRaises(ConfigError):
+                    OmniRouteProvider(settings)
 
 
 class ProviderUrlSecurityTests(unittest.TestCase):
