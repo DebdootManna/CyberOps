@@ -55,8 +55,27 @@ _HTTP_FAILURES: dict[int, tuple[str, str]] = {
           "(check model subscription-tier or permission restrictions)"),
     404: ("not_found",
           "HTTP 404: requested OmniRoute endpoint or model was not found"),
+    408: ("request_timeout",
+          "HTTP 408: OmniRoute or its upstream provider timed out waiting for the request"),
     429: ("rate_limited", "HTTP 429: OmniRoute rate limit reached"),
 }
+
+_QUOTA_EXHAUSTED_PATTERNS = (
+    "insufficient_quota",
+    "quota_exhausted",
+    "quota exceeded",
+    "exceeded your current quota",
+    "daily quota",
+)
+
+_UNSUPPORTED_TOOL_PATTERNS = (
+    "does not support tools",
+    "does not support function",
+    "tools is not supported",
+    "tool_choice is not supported",
+    "function calling is not supported",
+    "tool use is not supported",
+)
 
 
 _RETRY_AFTER_RES = (
@@ -146,10 +165,28 @@ class OmniRouteProvider:
             raise ProviderError("OmniRoute base URL must not contain a query or fragment")
 
     @property
-    def provider_info(self) -> dict[str, str]:
+    def provider_info(self) -> dict[str, Any]:
         parts = urlsplit(self.base_url)
-        return {"provider": self.name, "base_url": f"{parts.scheme}://{parts.netloc}{parts.path}",
-                "model": self.model, "selected_model_metadata": dict(self._selected_model_metadata)}
+        return {
+            "provider": self.name,
+            "base_url": f"{parts.scheme}://{parts.netloc}{parts.path}",
+            "model": self.model,
+            "routing_combo": self.is_routing_combo,
+            "free_tier_alias": self.is_free_tier_alias,
+            "selected_model_metadata": dict(self._selected_model_metadata),
+        }
+
+    @property
+    def is_auto_route(self) -> bool:
+        """True when the configured model uses OmniRoute's auto-combo syntax."""
+        return self.model == "auto" or self.model.startswith("auto/")
+
+    @property
+    def is_free_tier_alias(self) -> bool:
+        """True when the configured alias requests OmniRoute free-tier routing."""
+        return self.model == "auto/best-free" or (
+            self.is_auto_route and self.model.endswith(":free")
+        )
 
     @property
     def is_routing_combo(self) -> bool:
@@ -158,7 +195,10 @@ class OmniRouteProvider:
         A combo resolves to a different upstream model per request, so a
         successful readiness probe cannot guarantee later inference.
         """
-        return self._selected_model_metadata.get("owned_by") == "combo"
+        return (
+            self._selected_model_metadata.get("owned_by") == "combo"
+            or self.is_auto_route
+        )
 
     def _require_config(self) -> None:
         if not self.api_key:
@@ -257,16 +297,27 @@ class OmniRouteProvider:
                                         category="invalid_response") from None
         except urllib.error.HTTPError as exc:
             detail = self._http_error_detail(exc)
+            detail_lower = detail.lower()
             category, reason = _HTTP_FAILURES.get(exc.code, ("", ""))
-            transient = exc.code == 429
+            transient = exc.code in (408, 429)
             # A provider that does not support the OpenAI-compatible hint must
             # fail transparently with an actionable message. Never silently
             # drop the hint, switch providers, or retry a permanent request
             # error: the operator chooses ``none`` explicitly.
-            if exc.code in (400, 422) and "reasoning_effort" in detail.lower():
+            if exc.code in (400, 422) and "reasoning_effort" in detail_lower:
                 category = "unsupported_reasoning_effort"
                 reason = (f"HTTP {exc.code}: OmniRoute rejected the reasoning_effort hint; "
                           "set OMNIROUTE_REASONING_EFFORT=none to omit it")
+                transient = False
+            elif exc.code in (400, 422) and any(p in detail_lower for p in _UNSUPPORTED_TOOL_PATTERNS):
+                category = "unsupported_capability"
+                reason = (f"HTTP {exc.code}: selected OmniRoute model does not support "
+                          "required tool calling; choose a tool-capable model or routing alias")
+                transient = False
+            elif exc.code == 429 and any(p in detail_lower for p in _QUOTA_EXHAUSTED_PATTERNS):
+                category = "quota_exhausted"
+                reason = ("HTTP 429: OmniRoute or its upstream provider reported "
+                          "exhausted quota")
                 transient = False
             if not category:
                 if exc.code in (502, 503, 504):
@@ -597,8 +648,13 @@ class OmniRouteProvider:
         models = self._retry_transient(self.list_models, "model discovery")
         ids = [item["id"] for item in models]
         if self.model not in ids:
-            raise ProviderError("configured OMNIROUTE_MODEL is not present in authenticated /v1/models",
-                                category="model_not_advertised")
+            hint = (" (verify free-tier auto-combo alias is advertised in /v1/models; "
+                    "no fallback to paid or unconfigured models)"
+                    if self.is_free_tier_alias else "")
+            safe_model = sanitize_diagnostic(self.model, 128)
+            raise ProviderError(
+                f"configured OMNIROUTE_MODEL ({safe_model}) is not present in authenticated /v1/models{hint}",
+                category="model_not_advertised")
         selected = next(item for item in models if item["id"] == self.model)
         self._selected_model_metadata = {
             key: str(selected[key])[:128]

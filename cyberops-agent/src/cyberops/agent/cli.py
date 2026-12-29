@@ -65,7 +65,8 @@ def _announce_provider(provider: OmniRouteProvider, models: list[dict]) -> None:
     print(f"OmniRoute authenticated; selected model {provider.model} passed tool-call verification "
           f"({len(models)} models advertised).")
     if provider.is_routing_combo:
-        print("Note: this model is an OmniRoute routing combo; each request may be served by a "
+        tier_note = " (free-tier alias)" if getattr(provider, "is_free_tier_alias", False) else ""
+        print(f"Note: this model is an OmniRoute routing combo{tier_note}; each request may be served by a "
               "different upstream model, so readiness does not guarantee later inference.")
     if provider.last_served_model:
         print(f"Readiness probe was served by: {provider.last_served_model}.")
@@ -186,6 +187,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--allow-private-lab", action="store_true",
                         help="permit loopback targets only; intended for the included local lab")
     parser.add_argument("--lab", action="store_true", help="start the intentionally weak loopback demo and assess it")
+    parser.add_argument("--model", default="", help="override OMNIROUTE_MODEL for this run (e.g. auto/coding:free)")
     parser.add_argument("--max-iterations", type=int)
     parser.add_argument("--max-requests", type=int)
     parser.add_argument("--max-depth", type=int)
@@ -200,6 +202,8 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValidationError("--lab supplies its own loopback-only target and authorization")
             from .lab import LabServer
             settings = Settings.load(root=APP_ROOT)
+            if args.model:
+                settings.llm_model = args.model.strip()
             provider = OmniRouteProvider(settings)
             budget = _mode_budget(args.mode or "standard", args)
             ensure_omniroute()
@@ -222,6 +226,8 @@ def main(argv: list[str] | None = None) -> int:
         else:
             target_url, scope, mode, attester, private = _interactive(args)
             settings = Settings.load(root=APP_ROOT)
+            if args.model:
+                settings.llm_model = args.model.strip()
             provider = OmniRouteProvider(settings)
             budget = _mode_budget(mode, args)
             ensure_omniroute()

@@ -851,6 +851,102 @@ class UpstreamAvailabilityRetryTests(unittest.TestCase):
             self.assertEqual(ctx.exception.status, code)
 
 
+class AutoComboHardeningTests(unittest.TestCase):
+    def test_auto_and_free_tier_alias_flags(self):
+        for model, is_auto, is_free in (
+            ("auto/coding:free", True, True),
+            ("auto/best-free", True, True),
+            ("auto/coding:reliable", True, False),
+            ("auto", True, False),
+            ("gemini/gemini-3.1-flash-lite", False, False),
+        ):
+            with self.subTest(model=model):
+                p = provider_with(lambda *_a, **_k: None, model=model)
+                self.assertEqual(p.is_auto_route, is_auto)
+                self.assertEqual(p.is_free_tier_alias, is_free)
+                self.assertEqual(p.is_routing_combo, is_auto)
+                info = p.provider_info
+                self.assertEqual(info["routing_combo"], is_auto)
+                self.assertEqual(info["free_tier_alias"], is_free)
+
+    def test_unadvertised_free_tier_alias_fails_without_fallback(self):
+        requests = []
+
+        def opener(request, timeout=None):
+            requests.append(request)
+            return FakeResponse({"data": [{"id": "paid/model-x", "owned_by": "paid"}]})
+
+        provider = provider_with(opener, model="auto/coding:free")
+        with self.assertRaises(ProviderError) as ctx:
+            provider.connect_and_verify()
+        self.assertEqual(ctx.exception.category, "model_not_advertised")
+        self.assertIn("auto/coding:free", str(ctx.exception))
+        self.assertIn("no fallback", str(ctx.exception).lower())
+        self.assertEqual(len(requests), 1)  # only GET /models, never fell back to paid model
+
+    def test_http_408_is_classified_as_transient_request_timeout(self):
+        opener = http_error_opener(408, {"error": {"message": "request timed out"}})
+        with self.assertRaises(ProviderError) as ctx:
+            provider_with(opener).chat([{"role": "user", "content": "hi"}])
+        self.assertEqual(ctx.exception.category, "request_timeout")
+        self.assertEqual(ctx.exception.status, 408)
+        self.assertTrue(ctx.exception.transient)
+
+    def test_429_quota_exhausted_is_permanent_and_distinguished(self):
+        opener = http_error_opener(
+            429, {"error": {"message": "insufficient_quota: daily quota exceeded"}})
+        with self.assertRaises(ProviderError) as ctx:
+            provider_with(opener).chat([{"role": "user", "content": "hi"}])
+        self.assertEqual(ctx.exception.category, "quota_exhausted")
+        self.assertEqual(ctx.exception.status, 429)
+        self.assertFalse(ctx.exception.transient)
+
+    def test_unsupported_tool_calling_is_explicit_capability_error(self):
+        opener = http_error_opener(
+            400, {"error": {"message": "this model does not support tools"}})
+        with self.assertRaises(ProviderError) as ctx:
+            provider_with(opener).chat([{"role": "user", "content": "hi"}])
+        self.assertEqual(ctx.exception.category, "unsupported_capability")
+        self.assertEqual(ctx.exception.status, 400)
+        self.assertFalse(ctx.exception.transient)
+
+    def test_announce_provider_marks_free_tier_alias(self):
+        provider = provider_with(lambda *_a, **_k: None, model="auto/coding:free")
+        provider._selected_model_metadata = {"id": "auto/coding:free", "owned_by": "combo"}
+        provider.last_served_model = "gemini-3.1-flash-lite"
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            _announce_provider(provider, [{"id": "auto/coding:free"}])
+        output = buffer.getvalue()
+        self.assertIn("free-tier alias", output)
+        self.assertIn("gemini-3.1-flash-lite", output)
+
+    def test_model_switching_across_turns_keeps_tool_calls_and_evidence_intact(self):
+        class SwitchingProvider(ScriptedProvider):
+            def __init__(self, script, served_seq):
+                super().__init__(script)
+                self._served_seq = list(served_seq)
+
+            def chat(self, messages, tools=None, tool_choice="auto", timeout=45.0):
+                self.last_served_model = self._served_seq.pop(0)
+                return super().chat(messages, tools=tools, tool_choice=tool_choice,
+                                    timeout=timeout)
+
+        provider = SwitchingProvider([
+            tc("s1", "activate_skill",
+               {"skill_id": "website-recon", "reason": "initial recon"}),
+            complete("s2"),
+        ], ["free/model-a", "free/model-b"])
+        with tempfile.TemporaryDirectory() as tmp, LabServer() as site:
+            agent, _progress = build_agent(tmp, provider)
+            report = agent.run(site.url, ["127.0.0.1"], mode="quick",
+                               attester="test operator", attested=True,
+                               allow_private_lab=True)
+        self.assertTrue(report["executive_summary"]["agent_completed"])
+        self.assertEqual(provider.call_count, 2)
+        self.assertEqual(report["provider"]["served_models"], ["free/model-a", "free/model-b"])
+
+
 class DiagnosticSanitizationTests(unittest.TestCase):
     def test_credentials_and_controls_are_removed(self):
         text = sanitize_diagnostic(

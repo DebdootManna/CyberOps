@@ -192,8 +192,17 @@ def create_dashboard_router(orchestrator, settings, config, lifecycle, csrf_toke
         if not health["available"]:
             return {"gateway": health, "inference": {"available": False, "detail": "Gateway unavailable"}}
         try:
-            result = OmniRouteProvider(settings)._chat("Reply with the single word OK. This is a connectivity check.", timeout=15)
-            return {"gateway": health, "inference": {"available": bool(result), "detail": "Model request completed"}}
+            provider = OmniRouteProvider(settings)
+            models = provider.connect_and_verify()
+            return {"gateway": health, "inference": {
+                "available": True,
+                "model": provider.model,
+                "served_model": provider.last_served_model,
+                "routing_combo": provider.is_routing_combo,
+                "free_tier_alias": provider.is_free_tier_alias,
+                "models_advertised": len(models),
+                "detail": "Authenticated model discovery and tool-call canary succeeded",
+            }}
         except Exception as exc:
             # Never return request objects, exception text, URLs with credentials, or environment values.
             return {"gateway": health, "inference": {"available": False, "detail": f"Model request failed ({type(exc).__name__}); check model configuration and server logs"}}
