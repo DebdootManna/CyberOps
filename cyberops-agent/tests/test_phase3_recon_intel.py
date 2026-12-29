@@ -439,5 +439,222 @@ class BootstrapDenyAndReportParityTests(unittest.TestCase):
         self.assertIn("validation_summary", report)
 
 
+class Phase31AccuracyAndIntegrityTests(unittest.TestCase):
+    """Phase 3.1 regressions: scope consistency, dedup, finding_nature, planning."""
+
+    def test_scope_classification_suffix_scheme_port_additional_host_and_unknown(self):
+        from cyberops.agent.intel import _classify_scope
+        target = WebTarget("https://example.test/", "https", "example.test", 443, "/")
+        allowed = {"example.test", "api.example.test"}
+
+        cases = [
+            ("https://example.test/about", "same_origin"),
+            ("HTTPS://EXAMPLE.TEST:443/about", "same_origin"),
+            ("https://api.example.test/v1", "authorized_additional_host"),
+            ("http://example.test/about", "authorized_additional_host"),
+            ("https://example.test:8443/about", "authorized_additional_host"),
+            ("https://example.test.evil.com/", "external"),
+            ("https://notexample.test/", "external"),
+            ("https://evil.example/x", "external"),
+            ("ftp://example.test/file", "unknown"),
+            ("https://user:pass@example.test/", "unknown"),
+            ("not-a-url", "unknown"),
+        ]
+        for raw, expected in cases:
+            with self.subTest(url=raw):
+                status, _disp, _ident, _reason = _classify_scope(
+                    raw, target, allowed, False,
+                    validator=_validate_url, display_fn=_safe_display_url)
+                self.assertEqual(status, expected)
+
+    def test_inventory_blocks_out_of_scope_across_html_js_openapi_and_redirects(self):
+        target = WebTarget("https://example.test/", "https", "example.test", 443, "/")
+        allowed = {"example.test", "api.example.test"}
+        page_map = {
+            "https://example.test/": {
+                "url": "https://example.test/",
+                "evidence_id": "obs-0001",
+                "status": 200,
+                "content_type": "text/html",
+                "links": [
+                    "https://example.test/ok",
+                    "https://example.test.evil.com/phish",
+                    "http://example.test/downgrade",
+                    "https://api.example.test/v1",
+                ],
+                "script_urls": [
+                    "https://example.test/app.js",
+                    "https://cdn.example.test.evil.com/x.js",
+                ],
+                "forms": [
+                    {"action": "https://example.test:8443/submit", "method": "POST", "inputs": []},
+                ],
+                "redirects": [{"status": 302, "to": "https://evil.example/redirect"}],
+            }
+        }
+        observations = [
+            {"id": "obs-0002", "tool": "inspect_javascript", "url": "https://example.test/app.js",
+             "data": {"http_status": 200, "content_type": "application/javascript",
+                      "same_origin_route_references": [
+                          "https://example.test/real-ref",
+                          "https://example.test.evil.com/bad-js-ref",
+                          "//evil.example/proto-rel",
+                      ],
+                      "api_endpoint_candidates": []}},
+            {"id": "obs-0003", "tool": "inspect_openapi", "url": "https://example.test/openapi.json",
+             "data": {"routes": [
+                 {"path": "/api/public", "methods_documented": ["GET"]},
+                 {"path": "//evil.example/steal", "methods_documented": ["GET"]},
+             ]}},
+        ]
+        inv = build_endpoint_inventory(
+            page_map, observations, target=target, allowed_hosts=allowed,
+            validator=_validate_url, display_fn=_safe_display_url)
+        in_scope = {e["url"] for e in inv["endpoints"]}
+        self.assertIn("https://example.test/ok", in_scope)
+        self.assertIn("https://example.test/real-ref", in_scope)
+        self.assertIn("https://example.test/api/public", in_scope)
+        for bad in (
+            "https://example.test.evil.com/phish",
+            "http://example.test/downgrade",
+            "https://api.example.test/v1",
+            "https://cdn.example.test.evil.com/x.js",
+            "https://example.test:8443/submit",
+            "https://evil.example/redirect",
+            "https://example.test.evil.com/bad-js-ref",
+            "//evil.example/proto-rel",
+            "//evil.example/steal",
+        ):
+            self.assertNotIn(bad, in_scope)
+        self.assertTrue(all(e["scope_status"] == "same_origin" for e in inv["endpoints"]))
+        oos_statuses = {o["scope_status"] for o in inv["out_of_scope_references"]}
+        self.assertIn("external", oos_statuses)
+        self.assertIn("authorized_additional_host", oos_statuses)
+        self.assertGreater(inv["summary"]["out_of_scope_count"], 0)
+
+    def test_dedup_merges_across_evidence_ids_and_preserves_distinct_controls_and_urls(self):
+        observations = [
+            {"id": "obs-0001", "tool": "http_request", "url": "https://example.test/", "sha256": "h1"},
+            {"id": "obs-0002", "tool": "crawl_page", "url": "https://example.test/", "sha256": "h2"},
+            {"id": "obs-0003", "tool": "crawl_page", "url": "https://example.test/other", "sha256": "h3"},
+            {"id": "obs-0004", "tool": "tool_error", "url": "https://example.test/", "sha256": "h4"},
+        ]
+        raw = [
+            # Same control + normalized URL, different evidence IDs -> MERGE
+            {"check": "hsts_present", "title": "Missing HSTS", "severity": "Medium",
+             "evidence_ids": ["obs-0001"], "affected_url": "HTTPS://Example.TEST:443/",
+             "classification": "confirmed_observation"},
+            {"check": "hsts_present", "title": "Missing HSTS", "severity": "Medium",
+             "evidence_ids": ["obs-0002"], "affected_url": "https://example.test/",
+             "classification": "confirmed_observation"},
+            # Different control on same URL -> KEEP SEPARATE
+            {"check": "csp_present", "title": "Missing CSP", "severity": "Medium",
+             "evidence_ids": ["obs-0001"], "affected_url": "https://example.test/",
+             "classification": "confirmed_observation"},
+            # Same control on different URL -> KEEP SEPARATE
+            {"check": "hsts_present", "title": "Missing HSTS", "severity": "Medium",
+             "evidence_ids": ["obs-0003"], "affected_url": "https://example.test/other",
+             "classification": "confirmed_observation"},
+            # Equivalent model interpretations with DIFFERENT evidence IDs -> MERGE
+            {"title": "Potential session exposure", "severity": "High", "confidence": "high",
+             "evidence_ids": ["obs-0001"], "affected_url": "https://example.test/",
+             "explanation": "Session issue", "classification": "potential_model_interpretation"},
+            {"title": "  potential   session exposure ", "severity": "Low", "confidence": "low",
+             "evidence_ids": ["obs-0002"], "affected_url": "https://example.test/",
+             "explanation": "Session issue again", "classification": "potential_model_interpretation"},
+            # Rejected: no IDs / unknown ID / error-only ID
+            {"title": "No evidence", "evidence_ids": [], "classification": "potential_model_interpretation"},
+            {"title": "Unknown evidence", "evidence_ids": ["obs-9999"], "classification": "potential_model_interpretation"},
+            {"title": "Error-only evidence", "evidence_ids": ["obs-0004"], "classification": "potential_model_interpretation"},
+        ]
+        retained, _contextual, summary = validate_and_deduplicate_findings(
+            raw, observations, {}, _associate_overlapping_interpretations)
+        self.assertEqual(summary["duplicates_merged"], 2)
+        self.assertEqual(summary["rejected_count"], 3)
+        self.assertEqual(len(retained), 4)
+        hsts_root = next(f for f in retained if f.get("check") == "hsts_present"
+                         and "other" not in f.get("affected_url", ""))
+        self.assertEqual(hsts_root["evidence_ids"], ["obs-0001", "obs-0002"])
+        self.assertEqual(hsts_root["evidence_hashes"], {"obs-0001": "h1", "obs-0002": "h2"})
+        model_f = next(f for f in retained if f["classification"] == "potential_model_interpretation")
+        self.assertEqual(model_f["evidence_ids"], ["obs-0001", "obs-0002"])
+        self.assertEqual(model_f["evidence_hashes"], {"obs-0001": "h1", "obs-0002": "h2"})
+        self.assertEqual(model_f["severity"], "Low")
+        reasons = [r["reason"] for r in summary["rejected_findings"]]
+        self.assertTrue(any("no evidence" in r for r in reasons))
+        self.assertTrue(any("unknown evidence" in r for r in reasons))
+        self.assertTrue(any("disallowed" in r for r in reasons))
+
+    def test_finding_nature_classifications_match_actual_finding_types(self):
+        observations = [
+            {"id": "obs-0001", "tool": "http_request", "url": "https://example.test/", "sha256": "aaa"},
+        ]
+        raw = [
+            {"check": "hsts_present", "severity": "Medium", "title": "HSTS",
+             "evidence_ids": ["obs-0001"], "affected_url": "https://example.test/1"},
+            {"check": "server_banner", "severity": "Informational", "title": "Server",
+             "evidence_ids": ["obs-0001"], "affected_url": "https://example.test/2"},
+            {"check": "cert_validation", "severity": "High", "title": "Cert",
+             "evidence_ids": ["obs-0001"], "affected_url": "https://example.test/3"},
+            {"check": "cookie_host_prefix", "severity": "Medium", "title": "__Host-",
+             "evidence_ids": ["obs-0001"], "affected_url": "https://example.test/4"},
+            {"check": "referrer_policy", "severity": "Informational", "title": "Referrer",
+             "evidence_ids": ["obs-0001"], "affected_url": "https://example.test/5"},
+            {"check": "some_future_check", "severity": "Low", "title": "Future",
+             "evidence_ids": ["obs-0001"], "affected_url": "https://example.test/6"},
+            {"title": "Model lead", "severity": "Medium", "confidence": "high",
+             "evidence_ids": ["obs-0001"], "affected_url": "https://example.test/7",
+             "classification": "potential_model_interpretation"},
+        ]
+        retained, _ctx, _sum = validate_and_deduplicate_findings(
+            raw, observations, {}, _associate_overlapping_interpretations)
+        nature_by_title = {f["title"]: f["finding_nature"] for f in retained}
+        self.assertEqual(nature_by_title["HSTS"], "missing_security_control")
+        self.assertEqual(nature_by_title["Server"], "information_disclosure")
+        self.assertEqual(nature_by_title["Cert"], "certificate_or_crypto_configuration")
+        self.assertEqual(nature_by_title["__Host-"], "authentication_or_security_configuration")
+        self.assertEqual(nature_by_title["Referrer"], "informational_observation")
+        self.assertEqual(nature_by_title["Future"], "unknown_unclassified")
+        self.assertEqual(nature_by_title["Model lead"], "potential_vulnerability")
+
+    def test_adaptive_planning_uses_existing_findings_and_respects_critical_budget(self):
+        findings = [
+            {"check": "cookie_secure", "severity": "Medium",
+             "classification": "confirmed_observation",
+             "affected_url": "https://example.test/", "evidence_ids": ["obs-0001"]},
+            {"check": "cors_wildcard_credentials", "severity": "Low",
+             "classification": "confirmed_observation",
+             "affected_url": "https://example.test/", "evidence_ids": ["obs-0001"]},
+        ]
+        brief = build_planning_brief(
+            target_url="https://example.test/", mode="comprehensive",
+            page_map={"https://example.test/": {"url": "https://example.test/", "evidence_id": "obs-0001", "status": 200}},
+            observations=[{"id": "obs-0001", "tool": "http_request", "url": "https://example.test/", "data": {}}],
+            findings=findings,
+            endpoint_inventory={"endpoints": []},
+            activated_skills={},
+            iterations_remaining=8, http_requests_remaining=10, pages_remaining=10,
+            api_spec_detected=True, api_spec_analyzed=False,
+        )
+        self.assertEqual(brief["next_priorities"][0]["action"], "inspect_openapi")
+        self.assertIn("cookie_secure", brief["already_validated_checks"])
+        self.assertEqual(len(brief["unresolved_high_impact_observations"]), 1)
+        session_prio = next(p for p in brief["next_priorities"] if p["target"] == "session-security-review")
+        self.assertEqual(session_prio["priority"], "medium")
+
+        crit = build_planning_brief(
+            target_url="https://example.test/", mode="comprehensive",
+            page_map={"https://example.test/": {"url": "https://example.test/", "evidence_id": "obs-0001", "status": 200}},
+            observations=[{"id": "obs-0001", "tool": "http_request", "url": "https://example.test/", "data": {}}],
+            findings=findings,
+            endpoint_inventory={"endpoints": []},
+            activated_skills={},
+            iterations_remaining=1, http_requests_remaining=0, pages_remaining=0,
+            api_spec_detected=True, api_spec_analyzed=False,
+        )
+        self.assertEqual(crit["next_priorities"][0]["action"], "complete_assessment")
+        self.assertNotIn("inspect_openapi", [p["action"] for p in crit["next_priorities"]])
+
+
 if __name__ == "__main__":
     unittest.main()

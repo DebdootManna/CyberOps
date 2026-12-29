@@ -1507,7 +1507,8 @@ class AssessmentAgent:
                      md_escape(report["authorization"]["attester"]), "",
                      "## Attack surface inventory", "",
                      f"- Pages fetched: {len(report['attack_surface']['pages'])}",
-                     f"- Endpoint inventory: {ep_sum['total']} total ({ep_sum['verified_count']} verified fetched, {ep_sum['unverified_count']} unverified; API candidates: {ep_sum['api_candidates_total']} total, {ep_sum['api_candidates_verified']} verified, {ep_sum['api_candidates_unverified']} unverified)",
+                     f"- Endpoint inventory: {ep_sum['total']} total ({ep_sum['verified_count']} verified fetched, {ep_sum['unverified_count']} unverified; out-of-scope references: {ep_sum.get('out_of_scope_count', 0)}; API candidates: {ep_sum['api_candidates_total']} total, {ep_sum['api_candidates_verified']} verified, {ep_sum['api_candidates_unverified']} unverified)",
+                     f"- Endpoint scope breakdown: {md_escape(json.dumps(ep_sum.get('by_scope_status', {}), sort_keys=True))}",
                      f"- Endpoint verification breakdown: {md_escape(json.dumps(ep_sum['by_verification_status'], sort_keys=True))}",
                      f"- Discovery source breakdown: {md_escape(json.dumps(ep_sum['by_source'], sort_keys=True))}",
                      f"- URL inventory: {len(report['attack_surface']['url_inventory']['verified_fetched'])} verified fetched; "
@@ -1764,10 +1765,12 @@ class AssessmentAgent:
                              "</p><h2>Attack surface</h2><p>Pages: " + str(len(surface["pages"])) +
                              "; Endpoints: " + str(ep_sum_html["total"]) + " total (" +
                              str(ep_sum_html["verified_count"]) + " verified, " +
-                             str(ep_sum_html["unverified_count"]) + " unverified; API candidates: " +
+                             str(ep_sum_html["unverified_count"]) + " unverified; out-of-scope: " +
+                             str(ep_sum_html.get("out_of_scope_count", 0)) + "; API candidates: " +
                              str(ep_sum_html["api_candidates_total"]) + " total, " +
                              str(ep_sum_html["api_candidates_verified"]) + " verified, " +
                              str(ep_sum_html["api_candidates_unverified"]) + " unverified)" +
+                             "; Scope breakdown: " + html.escape(json.dumps(ep_sum_html.get("by_scope_status", {}), sort_keys=True)) +
                              "; Verification breakdown: " + html.escape(json.dumps(ep_sum_html["by_verification_status"], sort_keys=True)) +
                              "; Discovery source breakdown: " + html.escape(json.dumps(ep_sum_html["by_source"], sort_keys=True)) +
                              "; URL inventory: " + str(len(inventory["verified_fetched"])) + " verified fetched, " +
