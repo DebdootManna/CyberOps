@@ -21,7 +21,8 @@ from unittest.mock import patch
 
 from cyberops.agent import cli as agent_cli
 from cyberops.agent import webtools as webtools_module
-from cyberops.agent.core import AssessmentAgent, _build_url_inventory, evaluate_coverage
+from cyberops.agent.core import (AssessmentAgent, _associate_overlapping_interpretations,
+                                 _build_url_inventory, evaluate_coverage)
 from cyberops.agent.lab import LabServer
 from cyberops.agent.webtools import (AgentBudget, WebTarget, WebsiteTools,
                                      _PageParser, _organizational_domain)
@@ -207,8 +208,85 @@ class ProvenanceAndReportParityTests(unittest.TestCase):
         self.assertIn("deterministic_catalogue", html_text)
         self.assertIn("model\\_interpretation", markdown)
         self.assertIn("model_interpretation", html_text)
-        self.assertIn("Budget usage", markdown)
-        self.assertIn("Budget usage", html_text)
+        self.assertIn("Maximum budgets", markdown)
+        self.assertIn("Maximum budgets", html_text)
+
+
+class FindingQualityTests(unittest.TestCase):
+    def test_overlapping_header_interpretation_is_contextual_and_evidence_preserved(self):
+        deterministic = [
+            {"check": "hsts_present", "title": "Missing HSTS header",
+             "classification": "confirmed_observation", "evidence_ids": ["obs-1"]},
+            {"check": "csp_present", "title": "Missing Content-Security-Policy",
+             "classification": "confirmed_observation", "evidence_ids": ["obs-1"]},
+            {"check": "server_banner", "title": "Server banner disclosed",
+             "classification": "confirmed_observation", "evidence_ids": ["obs-1"]},
+        ]
+        interpretation = {"title": "Missing security headers and server disclosure",
+                          "explanation": "Missing HSTS, CSP, X-Frame-Options and server software version.",
+                          "impact": "Potential risk", "classification": "potential_model_interpretation",
+                          "evidence_ids": ["obs-1"]}
+        findings, contextual = _associate_overlapping_interpretations(deterministic + [interpretation])
+        self.assertEqual(len(findings), 3)
+        self.assertEqual(len(contextual), 1)
+        self.assertEqual(contextual[0]["evidence_ids"], ["obs-1"])
+        self.assertEqual({x["check"] for x in contextual[0]["related_deterministic_findings"]},
+                         {"hsts_present", "csp_present", "server_banner"})
+
+    def test_different_impact_and_non_overlapping_evidence_remain_separate(self):
+        deterministic = {"check": "hsts_present", "title": "Missing HSTS header",
+                         "classification": "confirmed_observation", "evidence_ids": ["obs-1"]}
+        interpretation = {"title": "Potential account exposure", "explanation": "Session impact",
+                          "impact": "Distinct session impact", "classification": "potential_model_interpretation",
+                          "evidence_ids": ["obs-2"]}
+        findings, contextual = _associate_overlapping_interpretations([deterministic, interpretation])
+        self.assertEqual(len(findings), 2)
+        self.assertEqual(contextual, [])
+
+    def test_single_control_overlap_is_associated_not_duplicated(self):
+        deterministic = [{"check": "hsts_present", "title": "Missing HSTS header",
+                           "classification": "confirmed_observation", "evidence_ids": ["obs-1"]}]
+        interpretation = {"title": "HSTS is missing",
+                          "explanation": "HSTS is missing from the recorded response.",
+                          "impact": "Potential risk", "classification": "potential_model_interpretation",
+                          "evidence_ids": ["obs-1"]}
+        findings, contextual = _associate_overlapping_interpretations(deterministic + [interpretation])
+        self.assertEqual(len(findings), 1)  # the deterministic finding remains
+        self.assertEqual(len(contextual), 1)  # the interpretation is associated, not duplicated
+        self.assertEqual(contextual[0]["evidence_ids"], ["obs-1"])
+        self.assertEqual(len(contextual[0]["related_deterministic_findings"]), 1)
+        self.assertEqual(contextual[0]["related_deterministic_findings"][0]["check"], "hsts_present")
+        self.assertEqual(contextual[0]["related_deterministic_findings"][0]["evidence_ids"], ["obs-1"])
+
+    def test_control_mention_without_shared_evidence_remains_separate(self):
+        deterministic = [{"check": "hsts_present", "title": "Missing HSTS header",
+                           "classification": "confirmed_observation", "evidence_ids": ["obs-1"]}]
+        interpretation = {"title": "HSTS is missing",
+                          "explanation": "HSTS is missing from the response.",
+                          "impact": "Potential risk", "classification": "potential_model_interpretation",
+                          "evidence_ids": ["obs-2"]}
+        findings, contextual = _associate_overlapping_interpretations(deterministic + [interpretation])
+        self.assertEqual(len(findings), 2)
+        self.assertEqual(contextual, [])
+
+    def test_model_finding_severity_and_confidence_are_capped(self):
+        target = WebTarget("https://127.0.0.1:8443/", "https", "127.0.0.1", 8443, "/")
+        tools = WebsiteTools(target, {"127.0.0.1"}, AgentBudget(max_duration_seconds=20),
+                             allow_private_lab=True)
+        http = tools._record("http_request", target.url, {"status": 200})
+        result = tools.record_potential_finding(
+            "Critical claim", "Critical", "high", [http["id"]], "Because of observed headers",
+            remediation="Apply hardening", skill_id="website-recon", impact="Limited impact.")
+        finding = result["finding"]
+        self.assertEqual(finding["severity"], "Low")
+        self.assertEqual(finding["proposed_severity"], "Critical")
+        self.assertEqual(finding["confidence"], "medium")
+        self.assertEqual(finding["proposed_confidence"], "high")
+        self.assertEqual(finding["classification"], "potential_model_interpretation")
+        with self.assertRaises(ValidationError):
+            tools.record_potential_finding(
+                "Bad claim", "Extreme", "high", [http["id"]], "Because",
+                remediation="r", skill_id="website-recon", impact="i")
 
     def test_text_only_then_corrective_completion(self):
         """COV-02 happy path: one corrective turn recovers the run."""

@@ -133,6 +133,40 @@ def _canonical_host(raw: str) -> str:
             raise ValidationError("target hostname is invalid") from None
 
 
+def normalize_url(url: str) -> str:
+    """Normalize an HTTP(S) URL for canonical deduplication without contacting it.
+
+    Lowercases scheme and host, removes default ports (:80/:443), collapses
+    POSIX dot-segments while preserving trailing slashes on directories/root,
+    and strips fragments. Query parameters are preserved verbatim.
+    """
+    if not isinstance(url, str) or not url.strip():
+        return ""
+    try:
+        parts = urlsplit(url.strip())
+        port = parts.port
+    except ValueError:
+        return ""
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https") or not parts.hostname:
+        return ""
+    try:
+        host = _canonical_host(parts.hostname)
+    except ValidationError:
+        return ""
+    default = 443 if scheme == "https" else 80
+    authority = f"[{host}]" if ":" in host else host
+    if port is not None and port != default:
+        authority = f"{authority}:{port}"
+    raw_path = parts.path or "/"
+    norm_path = posixpath.normpath(raw_path)
+    if not norm_path.startswith("/"):
+        norm_path = "/" + norm_path
+    if raw_path.endswith("/") and not norm_path.endswith("/"):
+        norm_path += "/"
+    return urlunsplit((scheme, authority, norm_path, parts.query, ""))
+
+
 def _validate_url(url: str, target: WebTarget, allowed_hosts: set[str],
                   allow_private_lab: bool) -> WebTarget:
     if not isinstance(url, str) or len(url) > 4096 or any(ord(c) < 32 for c in url):
@@ -260,6 +294,7 @@ class _PageParser(HTMLParser):
         self.links: list[str] = []
         self.scripts: list[str] = []
         self.forms: list[dict] = []
+        self.meta_generators: list[str] = []
         self._form: dict | None = None
 
     def handle_starttag(self, tag: str, attrs):
@@ -268,8 +303,13 @@ class _PageParser(HTMLParser):
             self.links.append(a["href"][:2048])
         if tag == "script" and a.get("src"):
             self.scripts.append(a["src"][:2048])
+        if tag == "meta" and a.get("name", "").lower() == "generator" and a.get("content"):
+            gen = sanitize_text(a["content"], 128)
+            if gen and gen not in self.meta_generators and len(self.meta_generators) < 10:
+                self.meta_generators.append(gen)
         if tag == "form":
             self._form = {"action": a.get("action", ""), "method": (a.get("method") or "get").upper(),
+                          "enctype": sanitize_text(a.get("enctype", ""), 64),
                           "inputs": []}
         if tag in ("input", "select", "textarea", "button") and self._form is not None:
             self._form["inputs"].append({"name": a.get("name", "")[:128],
@@ -278,6 +318,10 @@ class _PageParser(HTMLParser):
 
     def handle_endtag(self, tag: str):
         if tag == "form" and self._form is not None:
+            self._form["has_password_field"] = any(
+                str(inp.get("type", "")).lower() == "password"
+                for inp in self._form["inputs"]
+            )
             self.forms.append(self._form)
             self._form = None
 
@@ -542,8 +586,11 @@ class WebsiteTools:
         links, query_names, external_hosts = [], set(), set()
         for raw in parser.links:
             absolute = urljoin(url, raw)
+            normalized = normalize_url(absolute)
+            if not normalized:
+                continue
             try:
-                parts = urlsplit(absolute)
+                parts = urlsplit(normalized)
                 host = _canonical_host(parts.hostname or "")
             except (ValueError, ValidationError):
                 continue
@@ -551,11 +598,6 @@ class WebsiteTools:
                 if host:
                     external_hosts.add(host)
                 continue
-            normalized_path = posixpath.normpath(parts.path or "/")
-            if (parts.path or "/").endswith("/") and not normalized_path.endswith("/"):
-                normalized_path += "/"
-            normalized = urlunsplit((parts.scheme.lower(), parts.netloc.lower(), normalized_path,
-                                     parts.query, ""))
             for key, _ in parse_qsl(parts.query, keep_blank_values=True):
                 query_names.add(sanitize_text(key, 128))
             if normalized not in links and len(links) < 200:
@@ -564,12 +606,16 @@ class WebsiteTools:
         # reports/evidence use the redacted display forms computed below.
         canonical_links = list(links)
         scripts, external_script_hosts = [], set()
+        seen_scripts: set[str] = set()
         for raw in parser.scripts:
             absolute = urljoin(url, raw)
+            norm_script = normalize_url(absolute) or absolute
             try:
-                script_host = _canonical_host(urlsplit(absolute).hostname or "")
+                script_host = _canonical_host(urlsplit(norm_script).hostname or "")
                 if script_host in self.allowed_hosts:
-                    scripts.append(absolute)
+                    if norm_script not in seen_scripts:
+                        seen_scripts.add(norm_script)
+                        scripts.append(norm_script)
                 elif script_host:
                     external_script_hosts.add(script_host)
             except (ValueError, ValidationError):
@@ -577,20 +623,23 @@ class WebsiteTools:
         forms = []
         for form in parser.forms[:50]:
             action = urljoin(url, form["action"] or url)
+            entry_base = {"action": _safe_display_url(action), "method": form["method"],
+                          "inputs": form["inputs"][:40], "submitted": False,
+                          "has_password_field": bool(form.get("has_password_field"))}
+            if form.get("enctype"):
+                entry_base["enctype"] = form["enctype"]
             try:
                 _validate_url(action, self.target, self.allowed_hosts, self.allow_private_lab)
-                forms.append({"action": _safe_display_url(action), "method": form["method"],
-                              "inputs": form["inputs"][:40], "submitted": False})
+                forms.append(entry_base)
             except ValidationError:
-                forms.append({"action": _safe_display_url(action), "method": form["method"],
-                              "inputs": form["inputs"][:40], "submitted": False,
-                              "out_of_scope": True})
-        safe_names = {"server", "x-powered-by", "strict-transport-security",
+                forms.append({**entry_base, "out_of_scope": True})
+        safe_names = {"server", "x-powered-by", "x-aspnet-version", "x-aspnetmvc-version",
+                      "x-generator", "via", "strict-transport-security",
                       "content-security-policy", "content-security-policy-report-only",
                       "x-frame-options", "x-content-type-options", "referrer-policy",
                       "permissions-policy", "access-control-allow-origin",
-                      "access-control-allow-credentials", "vary", "content-type", "cache-control",
-                      "location"}
+                      "access-control-allow-credentials", "www-authenticate",
+                      "vary", "content-type", "cache-control", "location"}
         safe_headers = []
         for key, value in response["headers"]:
             lower = key.lower()
@@ -605,6 +654,7 @@ class WebsiteTools:
                 "cookies": response["cookies"], "links": [_safe_display_url(x) for x in links],
                 "_canonical_links": canonical_links,
                 "script_urls": [_safe_display_url(x) for x in scripts], "forms": forms,
+                "meta_generators": list(parser.meta_generators),
                 "external_link_hosts": sorted(external_hosts),
                 "external_script_hosts": sorted(external_script_hosts),
                 "query_parameter_names": sorted(query_names),
@@ -760,6 +810,8 @@ class WebsiteTools:
                 safe_headers = [[k, v] for k, v in response["headers"] if k.lower() != "set-cookie"]
                 if name == "robots.txt":
                     rules = []
+                    allow_rules = []
+                    crawl_delay = ""
                     active = False
                     for line in body.splitlines()[:5000]:
                         key, sep, value = line.partition(":")
@@ -770,6 +822,10 @@ class WebsiteTools:
                             active = value == "*"
                         elif active and key == "disallow" and value.startswith("/"):
                             rules.append(value[:512])
+                        elif active and key == "allow" and value.startswith("/"):
+                            allow_rules.append(value[:512])
+                        elif active and key == "crawl-delay" and value:
+                            crawl_delay = sanitize_text(value, 32)
                         elif key == "sitemap" and value:
                             canonical = self._validate_inventory_url(
                                 urljoin(url, value), "robots.txt", rejected)
@@ -778,11 +834,31 @@ class WebsiteTools:
                                 if display not in declared_sitemaps:
                                     declared_sitemaps.append(display)
                     self.robots_disallow = rules
-                    data = {"rules_disallow": rules[:100], "sitemaps": declared_sitemaps[:20],
+                    data = {"rules_disallow": rules[:100],
+                            "rules_allow": allow_rules[:100],
+                            "crawl_delay": crawl_delay,
+                            "sitemaps": declared_sitemaps[:20],
                             "declared_sitemaps": declared_sitemaps[:20],
                             "rejected_sitemap_references": rejected[:50]}
                 else:
-                    found = re.findall(r"<loc>\s*(.*?)\s*</loc>", body[:self.budget.max_response_bytes], re.I | re.S)
+                    body_slice = body[:self.budget.max_response_bytes]
+                    is_sitemap_index = bool(re.search(r"<sitemapindex\b", body_slice, re.I))
+                    if is_sitemap_index:
+                        nested = re.findall(r"<sitemap\b[^>]*>.*?<loc>\s*(.*?)\s*</loc>.*?</sitemap>",
+                                            body_slice, re.I | re.S)
+                        for raw in nested:
+                            text_value = raw.strip()
+                            if not text_value or any(ord(c) < 33 or ord(c) == 127 for c in text_value):
+                                rejected.append({"source": "sitemap.xml", "host": "(malformed)",
+                                                 "reason": "malformed sitemapindex location"})
+                                continue
+                            canonical = self._validate_inventory_url(
+                                urljoin(url, text_value), "sitemap.xml", rejected)
+                            if canonical is not None:
+                                display = _safe_display_url(canonical)
+                                if display not in declared_sitemaps:
+                                    declared_sitemaps.append(display)
+                    found = [] if is_sitemap_index else re.findall(r"<loc>\s*(.*?)\s*</loc>", body_slice, re.I | re.S)
                     seen_canonical: set[str] = set()
                     for raw in found:
                         text_value = raw.strip()
@@ -802,6 +878,8 @@ class WebsiteTools:
                             break
                     data = {"locations": locations[:1000],
                             "locations_count": len(locations),
+                            "sitemap_index": is_sitemap_index,
+                            "declared_sitemaps": declared_sitemaps[:50],
                             "rejected_sitemap_references": rejected[:50]}
                 data.update({"http_status": response["status"], "headers": safe_headers,
                              "body_bytes": response["body_bytes"], "body_capped": response["body_capped"]})
@@ -821,10 +899,11 @@ class WebsiteTools:
             raise ValidationError("JavaScript URL query is not fetched")
         response = self._fetch(candidate.url, html_parse=False)
         text = response["body"].decode("utf-8", "replace")
+        js_slice = text[:self.budget.max_response_bytes]
         route_pattern = re.compile(r"""(?:['"])((?:/|https?://)[^'"\s<>]{1,300})(?:['"])""")
         routes = []
         rejected = 0
-        for match in route_pattern.finditer(text[:self.budget.max_response_bytes]):
+        for match in route_pattern.finditer(js_slice):
             value = match.group(1)
             if not _plausible_js_reference(value):
                 rejected += 1
@@ -833,19 +912,57 @@ class WebsiteTools:
                 value = urljoin(candidate.url, value)
             try:
                 parsed = _validate_url(value, self.target, self.allowed_hosts, self.allow_private_lab)
-                display = _safe_display_url(parsed.url)
+                display = _safe_display_url(normalize_url(parsed.url) or parsed.url)
             except ValidationError:
                 continue
             if display not in routes:
                 routes.append(display)
             if len(routes) >= 200:
                 break
+        # Static API-call pattern extraction (inferred only, NEVER verified live).
+        api_candidates: list[dict] = []
+        seen_api_cand: set[tuple[str, str]] = set()
+        api_patterns = (
+            (re.compile(r"""fetch\(\s*['"]((?:/|https?://)[^'"\s<>]{1,300})['"]\s*,\s*\{[^}]{0,200}?method\s*:\s*['"]([A-Za-z]{3,7})['"]""", re.I | re.S), "fetch"),
+            (re.compile(r"""axios\.(get|post|put|patch|delete|head|options)\(\s*['"]((?:/|https?://)[^'"\s<>]{1,300})['"]""", re.I), "axios"),
+            (re.compile(r"""\.open\(\s*['"]([A-Za-z]{3,7})['"]\s*,\s*['"]((?:/|https?://)[^'"\s<>]{1,300})['"]""", re.I), "xhr"),
+        )
+        for pat, kind in api_patterns:
+            for match in pat.finditer(js_slice):
+                if kind == "fetch":
+                    raw_url, method = match.group(1), match.group(2).upper()
+                else:
+                    method, raw_url = match.group(1).upper(), match.group(2)
+                if not _plausible_js_reference(raw_url):
+                    continue
+                resolved = urljoin(candidate.url, raw_url) if raw_url.startswith("/") else raw_url
+                try:
+                    parsed = _validate_url(resolved, self.target, self.allowed_hosts, self.allow_private_lab)
+                    display = _safe_display_url(normalize_url(parsed.url) or parsed.url)
+                except ValidationError:
+                    continue
+                key = (display, method)
+                if key not in seen_api_cand and len(api_candidates) < 100:
+                    seen_api_cand.add(key)
+                    api_candidates.append({"url": display, "method": method, "pattern": kind,
+                                           "verified": False})
+                if display not in routes and len(routes) < 200:
+                    routes.append(display)
+        # Also mark quoted /api/... or /v1/... references without explicit method hints.
+        for ref in routes:
+            if re.search(r"/(?:api|v[0-9]+|graphql)(?:/|$|[.?])", urlsplit(ref).path, re.I):
+                key = (ref, "")
+                if not any(c["url"] == ref for c in api_candidates) and key not in seen_api_cand and len(api_candidates) < 100:
+                    seen_api_cand.add(key)
+                    api_candidates.append({"url": ref, "method": "", "pattern": "path_hint",
+                                           "verified": False})
         data = {"http_status": response["status"], "content_type": response["content_type"],
                 "body_bytes": response["body_bytes"], "body_capped": response["body_capped"],
                 "same_origin_route_references": routes,
+                "api_endpoint_candidates": api_candidates,
                 "rejected_route_candidates": rejected, "script_executed": False}
         evidence = self._record("inspect_javascript", response["url"], data)
-        self.progress(f"Static JavaScript inspection found {len(routes)} same-origin route references.")
+        self.progress(f"Static JavaScript inspection found {len(routes)} same-origin route references ({len(api_candidates)} inferred API candidates).")
         return {"evidence_id": evidence["id"], **data}
 
     def inspect_openapi(self) -> dict:
@@ -1111,8 +1228,15 @@ class WebsiteTools:
             raise ValidationError("invalid confidence")
         if not skill_id or len(skill_id) > 64:
             raise ValidationError("a potential finding must identify its responsible skill")
-        finding = {"title": sanitize_text(title, 256), "severity": severity,
-                   "confidence": confidence, "classification": "potential_model_interpretation",
+        # Model output remains explicitly unconfirmed. Keep the proposed
+        # rating for auditability, while applying conservative report bounds.
+        finding = {"title": sanitize_text(title, 256), "severity": min(
+                       severity, "Low", key=("Informational", "Low", "Medium", "High", "Critical").index),
+                   "proposed_severity": severity,
+                   "confidence": "low" if confidence == "low" else "medium",
+                   "proposed_confidence": confidence,
+                   "severity_basis": "Unconfirmed model interpretation; report severity is capped at Low.",
+                   "classification": "potential_model_interpretation",
                    "evidence_ids": evidence_ids,
                    "explanation": sanitize_text(explanation, 1500),
                    "remediation": sanitize_text(remediation, 1000),

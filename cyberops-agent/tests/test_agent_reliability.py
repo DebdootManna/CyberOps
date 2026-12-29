@@ -14,15 +14,18 @@ import tempfile
 import time
 import unittest
 import urllib.error
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 from cyberops.agent.core import AssessmentAgent
 from cyberops.agent.core import ProgressEvent
+from cyberops.agent.cli import render_progress_sink
 from cyberops.agent.lab import LabServer
 from cyberops.agent.webtools import AgentBudget
 from cyberops.config import Settings
 from cyberops.errors import ProviderError
+from cyberops.errors import SkillError
 from cyberops.providers.omniroute import OmniRouteProvider
 from cyberops.skills.registry import SkillRegistry
 
@@ -76,9 +79,26 @@ class ProgressEventTests(unittest.TestCase):
             self.assertIsInstance(events[0], ProgressEvent)
             self.assertEqual(events[0].name, "agent_progress")
             self.assertNotIn("Bearer hidden", events[0].detail)
-            self.assertIn("[AGENT PROGRESS]", messages[0])
+            self.assertEqual(messages, [])  # structured sink is the sole successful renderer
             agent.event_sink = lambda _event: (_ for _ in ()).throw(RuntimeError("sink down"))
             agent._emit("still running")
+            self.assertEqual(len(messages), 1)
+            self.assertIn("still running", messages[0])
+
+    def test_one_logical_event_has_one_non_tty_terminal_render(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            agent, _messages = build_agent(tmp, ScriptedProvider([]))
+            agent.event_sink = render_progress_sink
+            output = io.StringIO()
+            with redirect_stdout(output), patch("cyberops.agent.cli._is_tty", return_value=False):
+                agent._emit("safe event")
+            self.assertEqual(output.getvalue().splitlines(), ["[AGENT PROGRESS]: safe event"])
+
+    def test_tty_renderer_preserves_single_carriage_return_update(self):
+        output = io.StringIO()
+        with redirect_stdout(output), patch("cyberops.agent.cli._is_tty", return_value=True):
+            render_progress_sink(ProgressEvent("agent_progress", "safe event"))
+        self.assertEqual(output.getvalue(), "\r[AGENT PROGRESS]: safe event")
 
 
 def build_agent(tmp, provider, *, duration=30):
@@ -117,20 +137,69 @@ def crawl(cid, url, depth=1):
 
 
 class SignatureRecoveryTests(unittest.TestCase):
-    def test_failed_crawl_missing_skill_then_activate_then_same_crawl_succeeds(self):
+    def test_missing_skill_is_activated_before_crawl_dispatch(self):
         with tempfile.TemporaryDirectory() as tmp, LabServer() as site:
             script = [
                 crawl("c1", site.url),
-                tc("c2", "activate_skill", {"skill_id": "website-recon", "reason": "need recon"}),
-                crawl("c3", site.url),
                 complete(),
             ]
             agent, _p, progress, report = run_agent(script, site.url, tmp)
             self.assertTrue(report["executive_summary"]["agent_completed"])
             blob = json.dumps(report) + "\n".join(progress)
-            self.assertNotIn("duplicate action refused", blob)
-            self.assertIn("activate the website-recon skill before using crawl_site", blob)
+            self.assertNotIn("activate the website-recon skill before using crawl_site", blob)
+            self.assertIn("website-recon", [x["id"] for x in report["skills_activated"]])
             self.assertTrue(any(x["tool"] == "crawl_site" for x in report["checks_executed"]))
+
+    def test_active_prerequisite_is_reused_and_multiple_prerequisites_activate(self):
+        with tempfile.TemporaryDirectory() as tmp, LabServer() as site:
+            script = [
+                tc("s1", "activate_skill", {"skill_id": "website-recon", "reason": "recon"}),
+                crawl("c1", site.url), complete(),
+            ]
+            def configure(agent):
+                agent._TOOL_SKILLS = dict(agent._TOOL_SKILLS)
+                agent._TOOL_SKILLS["crawl_site"] = ("website-recon", "passive-recon")
+            agent, _p, _progress, report = run_agent(script, site.url, tmp, customize=configure)
+            self.assertIn("crawl_site", [x["tool"] for x in report["checks_executed"]])
+            active = {x["id"] for x in report["skills_activated"]}
+            self.assertEqual(active, {"website-recon", "passive-recon"})
+
+    def test_unknown_or_failed_skill_activation_does_not_dispatch_tool(self):
+        with tempfile.TemporaryDirectory() as tmp, LabServer() as site:
+            def configure(agent):
+                agent._TOOL_SKILLS = dict(agent._TOOL_SKILLS)
+                agent._TOOL_SKILLS["crawl_site"] = ("missing-skill",)
+            _agent, _p, _progress, report = run_agent(
+                [crawl("c1", site.url), complete()], site.url, tmp, customize=configure)
+            self.assertFalse(any(x["tool"] == "crawl_site" and x["outcome"] == "success"
+                                 for x in report["checks_executed"]))
+            self.assertTrue(any(x.get("classification") == "error" and "missing-skill" in x.get("error", "")
+                                for x in report["errors_and_inconclusive"]))
+
+    def test_unknown_skill_activation_is_a_tool_error_and_does_not_activate(self):
+        with tempfile.TemporaryDirectory() as tmp, LabServer() as site:
+            script = [tc("s1", "activate_skill", {"skill_id": "unknown-skill", "reason": "select skill"}),
+                      complete()]
+            agent, _provider, _progress, report = run_agent(script, site.url, tmp)
+            self.assertNotIn("unknown-skill", {x["id"] for x in report["skills_activated"]})
+            self.assertTrue(any(x.get("classification") == "error" and "unknown-skill" in x.get("error", "")
+                                for x in report["errors_and_inconclusive"]))
+
+    def test_failed_skill_body_load_prevents_prerequisite_tool_execution(self):
+        with tempfile.TemporaryDirectory() as tmp, LabServer() as site:
+            def configure(agent):
+                original = agent.registry.load_body
+                def fail(skill_id):
+                    if skill_id == "website-recon":
+                        raise SkillError("skill body unavailable")
+                    return original(skill_id)
+                agent.registry.load_body = fail
+            _agent, _provider, _progress, report = run_agent(
+                [crawl("c1", site.url), complete()], site.url, tmp, customize=configure)
+            self.assertFalse(any(x["tool"] == "crawl_site" and x["outcome"] == "success"
+                                 for x in report["checks_executed"]))
+            self.assertTrue(any(x.get("classification") == "error" and "skill body unavailable" in x.get("error", "")
+                                for x in report["errors_and_inconclusive"]))
 
     def test_successful_action_repeat_still_refused(self):
         with tempfile.TemporaryDirectory() as tmp, LabServer() as site:
@@ -145,6 +214,126 @@ class SignatureRecoveryTests(unittest.TestCase):
                                 for x in report["errors_and_inconclusive"]))
             crawls = [x for x in report["evidence"] if x["tool"] == "crawl_site"]
             self.assertEqual(len(crawls), 1)  # second identical crawl never executed
+
+
+class CompletionTerminalTests(unittest.TestCase):
+    def test_successful_completion_is_terminal_and_report_is_saved_once(self):
+        with tempfile.TemporaryDirectory() as tmp, LabServer() as site:
+            provider = ScriptedProvider([complete(), complete()])
+            agent, progress = build_agent(tmp, provider)
+            saves = []
+            original_save = agent._save
+            def save_once(report):
+                saves.append(report["assessment_id"])
+                return original_save(report)
+            agent._save = save_once
+            report = agent.run(site.url, ["127.0.0.1"], mode="quick",
+                               attester="test operator", attested=True,
+                               allow_private_lab=True)
+            self.assertTrue(report["executive_summary"]["agent_completed"])
+            self.assertEqual(provider.call_count, 1)
+            self.assertEqual(saves, [report["assessment_id"]])
+            self.assertTrue(Path(report["report_paths"]["json"]).is_file())
+
+    def test_report_persistence_failure_propagates(self):
+        with tempfile.TemporaryDirectory() as tmp, LabServer() as site:
+            provider = ScriptedProvider([complete()])
+            agent, _progress = build_agent(tmp, provider)
+
+            def boom(report):
+                raise OSError("disk full")
+
+            agent._save = boom
+            with self.assertRaises(OSError):
+                agent.run(site.url, ["127.0.0.1"], mode="quick",
+                          attester="test operator", attested=True,
+                          allow_private_lab=True)
+
+    def test_loopback_e2e_renders_once_activates_prerequisite_and_saves_one_report(self):
+        with tempfile.TemporaryDirectory() as tmp, LabServer() as site:
+            provider = ScriptedProvider([crawl("c1", site.url), complete()])
+            agent, progress = build_agent(tmp, provider)
+            agent.event_sink = render_progress_sink
+            save_count = []
+            original_save = agent._save
+            def save_once(report):
+                save_count.append(report["assessment_id"])
+                return original_save(report)
+            agent._save = save_once
+            output = io.StringIO()
+            with redirect_stdout(output), patch("cyberops.agent.cli._is_tty", return_value=False):
+                report = agent.run(site.url, ["127.0.0.1"], mode="quick",
+                                   attester="test operator", attested=True,
+                                   allow_private_lab=True)
+            visible = output.getvalue()
+            self.assertEqual(visible.count("[AGENT PROGRESS]: Action selected: crawl_site"), 1)
+            self.assertIn("website-recon", {x["id"] for x in report["skills_activated"]})
+            self.assertTrue(any(x["tool"] == "crawl_site" and x["outcome"] == "success"
+                                for x in report["checks_executed"]))
+            self.assertEqual(provider.call_count, 2)
+            self.assertEqual(save_count, [report["assessment_id"]])
+            self.assertEqual(progress, [])  # terminal sink handled each structured event
+
+    def test_successful_repeat_completion_is_idempotent(self):
+        with tempfile.TemporaryDirectory() as tmp, LabServer() as site:
+            agent, _messages = build_agent(tmp, ScriptedProvider([]))
+            agent.tools = None
+            agent._completed = True
+            # Guard is checked before tool state is accessed or changed.
+            result = agent._dispatch("complete_assessment", {
+                "summary": "second request", "limitations": [], "reason": "repeat"}, {})
+            self.assertTrue(result["already_completed"])
+
+
+class _StubTarget:
+    url = "https://example.test/"
+
+
+class _StubTools:
+    """Minimal WebsiteTools stand-in for dispatch-level prerequisite tests."""
+
+    def __init__(self):
+        self.target = _StubTarget()
+        self.executed = []
+
+    def _record(self, tool, url, data):
+        return {"id": "obs-stub"}
+
+    def inspect_tls(self):
+        self.executed.append("inspect_tls")
+        return {"ok": True}
+
+
+class SkillPrerequisiteEnforcementTests(unittest.TestCase):
+    def test_ask_skill_is_required_before_inspect_tls_dispatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            agent, _messages = build_agent(tmp, ScriptedProvider([]))
+            stub = _StubTools()
+            agent.tools = stub
+            result = agent._dispatch("inspect_tls", {"reason": "inspect the TLS handshake"}, {})
+            self.assertFalse(result.get("ok", False))
+            self.assertIn("activate the tls-security-analysis skill before using inspect_tls",
+                          result["error"]["message"])
+            self.assertEqual(stub.executed, [])  # the tool never ran
+            # Explicit activation of the ask skill permits the tool dispatch.
+            activated = agent._dispatch("activate_skill", {"skill_id": "tls-security-analysis",
+                                                           "reason": "review TLS"}, {})
+            self.assertIn("skill", activated)
+            self.assertIn("instructions", activated)
+            self.assertIn("tls-security-analysis", agent.activated)
+            result = agent._dispatch("inspect_tls", {"reason": "inspect the TLS handshake"}, {})
+            self.assertTrue(result.get("ok", False))
+            self.assertEqual(stub.executed, ["inspect_tls"])
+
+    def test_failed_completion_is_rejected_and_does_not_complete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            agent, _messages = build_agent(tmp, ScriptedProvider([]))
+            agent.tools = _StubTools()
+            result = agent._dispatch("complete_assessment", {"reason": "missing summary"}, {})
+            self.assertFalse(result.get("ok", False))
+            self.assertIn("tool arguments do not match the declared schema",
+                          result["error"]["message"])
+            self.assertFalse(agent._completed)
 
 
 class ProviderRetryTests(unittest.TestCase):

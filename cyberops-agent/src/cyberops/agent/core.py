@@ -25,6 +25,8 @@ from ..sanitize import sanitize_text, sanitize_diagnostic
 from ..skills.registry import SkillRegistry
 from .webtools import (AgentBudget, WebsiteTools, WebTarget, _safe_display_url,
                        _validate_url, validate_target)
+from .intel import (build_endpoint_inventory, build_planning_brief,
+                    build_remediation_plan, validate_and_deduplicate_findings)
 from ..sanitize import redact_obj
 
 
@@ -58,19 +60,19 @@ def tool_schemas() -> list[dict]:
                 {"skill_id": string}, ["skill_id"]),
         _schema("read_skill_resource", "Read one on-demand UTF-8 text resource inside an activated skill; scripts are text only and never executed.",
                 {"skill_id": string, "path": string}, ["skill_id", "path"]),
-        _schema("crawl_site", "Crawl internal pages under the target's same origin with the stated depth/page budgets. GET only; query-bearing URLs are inventoried, not fetched; forms are not submitted.",
+        _schema("crawl_site", "Requires the website-recon skill. Crawl internal pages under the target's same origin with the stated depth/page budgets. GET only; query-bearing URLs are inventoried, not fetched; forms are not submitted.",
                 {"start_url": string, "max_depth": integer, "max_pages": integer},
                 ["start_url", "max_depth", "max_pages"]),
-        _schema("http_request", "Make one bounded, pinned-IP GET to a URL on the exact authorized origin; no cookies or credentials are sent.",
+        _schema("http_request", "Requires the website-recon skill. Make one bounded, pinned-IP GET to a URL on the exact authorized origin; no cookies or credentials are sent.",
                 {"url": string}, ["url"]),
-        _schema("lookup_dns", "Resolve the authorized hostname and apply blocked-address checks.", {}, []),
-        _schema("inspect_tls", "Inspect one TLS handshake for the authorized HTTPS origin.", {}, []),
-        _schema("inspect_robots_sitemap", "Fetch and parse robots.txt and sitemap.xml on the authorized origin.", {}, []),
-        _schema("inspect_javascript", "Statically inspect one same-origin JavaScript file for route references; do not execute it.",
+        _schema("lookup_dns", "Requires the passive-recon skill. Resolve the authorized hostname and apply blocked-address checks.", {}, []),
+        _schema("inspect_tls", "Requires the tls-security-analysis skill. Inspect one TLS handshake for the authorized HTTPS origin.", {}, []),
+        _schema("inspect_robots_sitemap", "Requires the website-recon skill. Fetch and parse robots.txt and sitemap.xml on the authorized origin.", {}, []),
+        _schema("inspect_javascript", "Requires the client-side-security-review skill. Statically inspect one same-origin JavaScript file for route references; do not execute it.",
                 {"url": string}, ["url"]),
-        _schema("inspect_openapi", "Check a short fixed list of common same-origin paths for public OpenAPI/Swagger documentation; never execute documented operations.",
+        _schema("inspect_openapi", "Requires the api-security-review skill. Check a short fixed list of common same-origin paths for public OpenAPI/Swagger documentation; never execute documented operations.",
                 {}, []),
-        _schema("analyze_security_config", "Run deterministic header and cookie checks on a recorded HTTP response.",
+        _schema("analyze_security_config", "Requires the http-security-analysis skill. Run deterministic header and cookie checks on a recorded HTTP response.",
                 {"evidence_id": string}, ["evidence_id"]),
         _schema("record_potential_finding", "Record a potential interpretation only when citing actual evidence IDs. This does not confirm a vulnerability.",
                 {"title": string, "severity": {"type": "string", "enum": ["Critical", "High", "Medium", "Low", "Informational"]},
@@ -97,6 +99,57 @@ def _is_page_candidate(url: str) -> bool:
     except ValueError:
         return False
     return not path.endswith(_ASSET_SUFFIXES)
+
+
+_HEADER_CONTROL_TERMS = {
+    "hsts": ("hsts", "strict-transport-security"),
+    "csp": ("csp", "content-security-policy"),
+    "clickjacking": ("clickjacking", "x-frame-options", "frame-ancestors"),
+    "content_type": ("x-content-type-options", "mime-sniffing"),
+    "referrer": ("referrer-policy",),
+    "permissions": ("permissions-policy",),
+    "server_banner": ("server banner", "server header", "server software version"),
+}
+
+
+def _associate_overlapping_interpretations(findings: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Move model interpretations beside the deterministic findings they cover.
+
+    Association requires shared evidence plus a matching security-control
+    mention, so unrelated impacts on the same page remain independent.
+    A single matching control is enough: the interpretation still overlaps
+    that deterministic finding and must not be duplicated as a second
+    top-level finding.
+    """
+    retained, contextual = [], []
+    deterministic = [f for f in findings
+                     if f.get("classification") == "confirmed_observation"]
+    for finding in findings:
+        if finding.get("classification") != "potential_model_interpretation":
+            retained.append(finding)
+            continue
+        text = " ".join(str(finding.get(key, "")) for key in ("title", "explanation", "impact")).lower()
+        mentioned = {control for control, terms in _HEADER_CONTROL_TERMS.items()
+                     if any(term in text for term in terms)}
+        related_by_control = {}
+        finding_evidence = set(finding.get("evidence_ids", []))
+        for control in mentioned:
+            for item in deterministic:
+                observed = " ".join(str(item.get(key, "")) for key in ("title", "check")).lower()
+                if (finding_evidence & set(item.get("evidence_ids", []))
+                        and any(term in observed for term in _HEADER_CONTROL_TERMS[control])):
+                    related_by_control[control] = item
+                    break
+        related = list({id(item): item for item in related_by_control.values()}.values())
+        if not related:
+            retained.append(finding)
+            continue
+        finding["related_deterministic_findings"] = [
+            {"check": item.get("check", ""), "title": item.get("title", ""),
+             "evidence_ids": list(item.get("evidence_ids", []))}
+            for item in related]
+        contextual.append(finding)
+    return retained, contextual
 
 
 # COV-04: only genuine assessment/check tools count as model-directed checks.
@@ -388,14 +441,14 @@ Initial reconnaissance and its evidence are in the conversation. First select re
 
 class AssessmentAgent:
     _TOOL_SKILLS = {
-        "crawl_site": "website-recon",
-        "http_request": "website-recon",
-        "inspect_robots_sitemap": "website-recon",
-        "lookup_dns": "passive-recon",
-        "inspect_tls": "tls-security-analysis",
-        "inspect_javascript": "client-side-security-review",
-        "inspect_openapi": "api-security-review",
-        "analyze_security_config": "http-security-analysis",
+        "crawl_site": ("website-recon",),
+        "http_request": ("website-recon",),
+        "inspect_robots_sitemap": ("website-recon",),
+        "lookup_dns": ("passive-recon",),
+        "inspect_tls": ("tls-security-analysis",),
+        "inspect_javascript": ("client-side-security-review",),
+        "inspect_openapi": ("api-security-review",),
+        "analyze_security_config": ("http-security-analysis",),
     }
 
     def __init__(self, settings: Settings, registry: SkillRegistry, provider,
@@ -454,11 +507,14 @@ class AssessmentAgent:
         if self.event_sink is not None:
             try:
                 self.event_sink(ProgressEvent("agent_progress", safe))
+                return
             except Exception:
                 # Observability is best effort and must never alter assessment behavior.
                 pass
-        self.progress(_render_progress_event(ProgressEvent("agent_progress", safe))
-                      if self.event_sink is not None else safe)
+            # Preserve a textual fallback if the structured consumer failed.
+            self.progress(_render_progress_event(ProgressEvent("agent_progress", safe)))
+            return
+        self.progress(safe)
 
     def _obs(self, tool: str, url: str, data: dict) -> dict:
         assert self.tools is not None
@@ -513,23 +569,17 @@ class AssessmentAgent:
                 raise ValidationError(f"tool argument {name!r} has the wrong type")
 
     def _dispatch(self, name: str, args: dict, evidence_meta: dict) -> dict:
+        if name == "complete_assessment" and self._completed:
+            return {"completed": True, "already_completed": True}
         assert self.tools is not None
         reason = sanitize_text(args.get("reason", ""), 200)
         self._emit(f"Action selected: {name} — {reason or 'model selected this check from observed evidence.'}")
         try:
-            required_skill = self._TOOL_SKILLS.get(name)
-            if required_skill and required_skill not in self.activated:
-                raise ValidationError(f"activate the {required_skill} skill before using {name}")
             if name == "activate_skill":
                 self._require(args, ["skill_id"], {"skill_id": str})
                 skill_id = args["skill_id"]
-                skill = self.registry.get(skill_id)
-                if skill_id not in self.activated:
-                    body = self.registry.load_body(skill_id)
-                    self.activated[skill_id] = {"id": skill_id, "name": skill.name,
-                                                "activated_at": datetime.now(timezone.utc).isoformat(),
-                                                "sha256": hashlib.sha256(body.encode()).hexdigest()}
-                    self._emit(f"Activating {skill.name} skill.")
+                skill, body = self._activate_required_skill(skill_id)
+                if body:
                     return {"skill": skill.metadata(), "instructions": body[:24000]}
                 return {"skill": self.activated[skill_id], "already_activated": True}
             if name == "read_skill_resource":
@@ -544,27 +594,35 @@ class AssessmentAgent:
                               {"start_url": str, "max_depth": int, "max_pages": int})
                 if args["max_depth"] > self.budget.max_crawl_depth or args["max_pages"] > self.budget.max_pages:
                     raise ValidationError("requested crawl exceeds configured budget")
+                self._ensure_tool_skills(name)
                 return self.tools.crawl_site(args["start_url"], args["max_depth"], args["max_pages"])
             if name == "http_request":
                 self._require(args, ["url"], {"url": str})
+                self._ensure_tool_skills(name)
                 return self.tools.http_request(args["url"])
             if name == "lookup_dns":
                 self._require(args, [], {})
+                self._ensure_tool_skills(name)
                 return self.tools.lookup_dns()
             if name == "inspect_tls":
                 self._require(args, [], {})
+                self._ensure_tool_skills(name)
                 return self.tools.inspect_tls()
             if name == "inspect_robots_sitemap":
                 self._require(args, [], {})
+                self._ensure_tool_skills(name)
                 return self.tools.inspect_robots_sitemap()
             if name == "inspect_javascript":
                 self._require(args, ["url"], {"url": str})
+                self._ensure_tool_skills(name)
                 return self.tools.inspect_javascript(args["url"])
             if name == "inspect_openapi":
                 self._require(args, [], {})
+                self._ensure_tool_skills(name)
                 return self.tools.inspect_openapi()
             if name == "analyze_security_config":
                 self._require(args, ["evidence_id"], {"evidence_id": str})
+                self._ensure_tool_skills(name)
                 return self.tools.analyze_security_config(args["evidence_id"])
             if name == "record_potential_finding":
                 self._require(args, ["title", "severity", "confidence", "evidence_ids", "skill_id",
@@ -578,6 +636,8 @@ class AssessmentAgent:
                     args["explanation"], args["remediation"],
                     skill_id=args["skill_id"], impact=args["impact"])
             if name == "complete_assessment":
+                if self._completed:
+                    return {"completed": True, "already_completed": True}
                 self._require(args, ["summary", "limitations"],
                               {"summary": str, "limitations": list})
                 if len(args["limitations"]) > 20 or any(not isinstance(x, str) for x in args["limitations"]):
@@ -628,6 +688,42 @@ class AssessmentAgent:
             self._emit(f"Tool {name} returned a structured error: {sanitize_text(exc, 200)}")
             return self._tool_error(name, str(exc))
 
+    def _activate_required_skill(self, skill_id: str):
+        """Load one known prerequisite, returning (skill, body-or-empty)."""
+        skill = self.registry.get(skill_id)
+        if skill.manifest.permission == "deny":
+            raise ValidationError(f"skill {skill_id} is denied by its manifest")
+        if skill_id in self.activated:
+            return skill, ""
+        body = self.registry.load_body(skill_id)
+        self.activated[skill_id] = {"id": skill_id, "name": skill.name,
+                                    "activated_at": datetime.now(timezone.utc).isoformat(),
+                                    "sha256": hashlib.sha256(body.encode()).hexdigest()}
+        self._emit(f"Activating {skill.name} skill.")
+        return skill, body
+
+    def _ensure_tool_skills(self, tool_name: str) -> None:
+        """Activate only the prerequisites of a validated tool invocation."""
+        for skill_id in self._TOOL_SKILLS.get(tool_name, ()):
+            skill = self.registry.get(skill_id)
+            if skill.manifest.permission == "deny":
+                raise ValidationError(f"skill {skill_id} is denied by its manifest")
+            if skill.manifest.permission == "ask" and skill_id not in self.activated:
+                raise ValidationError(f"activate the {skill_id} skill before using {tool_name}")
+            if skill.manifest.permission == "allow":
+                self._activate_required_skill(skill_id)
+
+    def _bootstrap_denied_skill(self, tool_name: str) -> str | None:
+        """Return a denied skill id if manifest policy forbids a bootstrap tool."""
+        for skill_id in self._TOOL_SKILLS.get(tool_name, ()):
+            try:
+                skill = self.registry.get(skill_id)
+            except CyberOpsError:
+                continue
+            if skill.manifest.permission == "deny":
+                return skill_id
+        return None
+
     def _bootstrap(self, target: WebTarget, resolved: list[str]) -> None:
         assert self.tools is not None
         bootstrap_before = {x["id"] for x in self.tools.observations}
@@ -641,24 +737,23 @@ class AssessmentAgent:
                 "initial_reconnaissance_started", assessment_id=self._assessment_id,
                 homepage=self.tools.target.url):
             raise ToolError("audit log is unavailable; target contact refused")
-        try:
-            self.tools.lookup_dns()
-        except CyberOpsError as exc:
-            self._tool_error("lookup_dns", str(exc))
-        initial = WebTarget(target.supplied, target.scheme, target.hostname, target.port, target.path, "")
-        try:
-            self.tools.http_request(initial.url)
-        except CyberOpsError as exc:
-            self._tool_error("http_request", str(exc))
-        if target.scheme == "https":
+
+        def _run_bootstrap_step(tool_name: str, fn: Callable[[], object]) -> None:
+            denied = self._bootstrap_denied_skill(tool_name)
+            if denied:
+                self._tool_error(tool_name, f"skill {denied} is denied by its manifest")
+                return
             try:
-                self.tools.inspect_tls()
+                fn()
             except CyberOpsError as exc:
-                self._tool_error("inspect_tls", str(exc))
-        try:
-            self.tools.inspect_robots_sitemap()
-        except CyberOpsError as exc:
-            self._tool_error("inspect_robots_sitemap", str(exc))
+                self._tool_error(tool_name, str(exc))
+
+        _run_bootstrap_step("lookup_dns", self.tools.lookup_dns)
+        initial = WebTarget(target.supplied, target.scheme, target.hostname, target.port, target.path, "")
+        _run_bootstrap_step("http_request", lambda: self.tools.http_request(initial.url))
+        if target.scheme == "https":
+            _run_bootstrap_step("inspect_tls", self.tools.inspect_tls)
+        _run_bootstrap_step("inspect_robots_sitemap", self.tools.inspect_robots_sitemap)
         self._emit(f"Initial reconnaissance recorded {len(self.tools.observations)} evidence items.")
         self._bootstrap_evidence_ids = {x["id"] for x in self.tools.observations} - bootstrap_before
         if self.audit is not None and not self.audit.record(
@@ -667,6 +762,36 @@ class AssessmentAgent:
                 http_requests=self.budget.http_requests_used):
             self._audit_failed = True
 
+    def _current_planning_brief(self, target: WebTarget, scope_hosts: set[str], mode: str) -> dict:
+        assert self.tools is not None
+        ep_inv = build_endpoint_inventory(
+            self.tools.pages, self.tools.observations,
+            target=target, allowed_hosts=set(scope_hosts),
+            allow_private_lab=self.tools.allow_private_lab,
+            validator=_validate_url, display_fn=_safe_display_url)
+        api_spec_detected = any(_fetched_api_spec(o) for o in self.tools.observations)
+        api_spec_analyzed = any(
+            o.get("tool") == "inspect_openapi"
+            and isinstance(o.get("data"), dict)
+            and o["data"].get("found") is not False
+            and isinstance(o["data"].get("routes"), list)
+            for o in self.tools.observations
+        )
+        return build_planning_brief(
+            target_url=self.tools.observations[0]["url"],
+            mode=mode,
+            page_map=self.tools.pages,
+            observations=self.tools.observations,
+            findings=self.tools.all_findings(),
+            endpoint_inventory=ep_inv,
+            activated_skills=self.activated,
+            iterations_remaining=max(0, self.budget.max_iterations - self._iterations_used),
+            http_requests_remaining=max(0, self.budget.max_http_requests - self.budget.http_requests_used),
+            pages_remaining=max(0, self.budget.max_pages - len(self.tools.pages)),
+            api_spec_detected=api_spec_detected,
+            api_spec_analyzed=api_spec_analyzed,
+        )
+
     def _run_loop(self, target: WebTarget, scope_hosts: set[str], mode: str) -> None:
         assert self.tools is not None
         self._active_target = target
@@ -674,10 +799,14 @@ class AssessmentAgent:
         self._active_mode = mode
         metadata = [{"name": item["name"], "description": item["description"]}
                     for item in self.registry.list_metadata()]
+        initial_brief = self._current_planning_brief(target, scope_hosts, mode)
         context = {"target": {"origin": target.origin, "url": self.tools.observations[0]["url"],
                                "exact_authorized_hosts": sorted(scope_hosts), "mode": mode},
                    "available_skills": metadata,
+                   "tool_prerequisites": {tool: list(skills)
+                                          for tool, skills in self._TOOL_SKILLS.items()},
                    "initial_reconnaissance": self.tools.observations,
+                   "planning_brief": initial_brief,
                    "budgets": {"max_iterations": self.budget.max_iterations,
                                "max_http_requests": self.budget.max_http_requests,
                                "http_requests_used": self.budget.http_requests_used,
@@ -700,6 +829,17 @@ class AssessmentAgent:
                 self._emit("Assessment duration budget exhausted; stopping the model loop.")
                 break
             self._iterations_used += 1
+            brief = self._current_planning_brief(target, scope_hosts, mode)
+            top_priorities = brief.get("next_priorities") or []
+            if top_priorities:
+                top = top_priorities[0]
+                plan_msg = (f"Priority: {top.get('action', '')} on {top.get('target', '')} "
+                            f"({top.get('priority', 'medium')}) — {top.get('why', '')}")
+                if self.event_sink is not None:
+                    try:
+                        self.event_sink(ProgressEvent("planning_priority", sanitize_diagnostic(plan_msg, 300)))
+                    except Exception:
+                        pass
             self._emit(f"Planning next assessment action ({self._iterations_used}/{self.budget.max_iterations}).")
             message = None
             retried = False
@@ -916,25 +1056,21 @@ class AssessmentAgent:
         assert self.tools is not None
         findings = self.tools.all_findings()
         # EVID-02/EVID-03: work on an independent deep copy of the findings.
-        # Provenance backfill below must never reach back into a dictionary
-        # that was recorded as evidence and already hashed.
+        # Provenance backfill and validation below must never reach back into
+        # a dictionary that was recorded as evidence and already hashed.
         findings = copy.deepcopy(findings)
         if self.settings.redaction_terms:
             findings = redact_obj(findings, self.settings.redaction_terms)
-        # PROV-01: backfill provenance for any finding source that predates
-        # the explicit fields; `skill_activated` reflects skills actually
-        # activated during this assessment (see skills_activated list).
-        for _finding in findings:
-            if isinstance(_finding, dict):
-                _finding.setdefault("owning_skill", _finding.get("skill", ""))
-                _finding.setdefault(
-                    "origin",
-                    "model_interpretation" if _finding.get("classification") == "potential_model_interpretation"
-                    else "deterministic_catalogue")
-                _finding["skill_activated"] = _finding.get("owning_skill", "") in self.activated
+        # Phase 5: distinct evidence-driven finding validation, severity-cap
+        # enforcement, deduplication, and contextual association.
+        findings, contextual_interpretations, validation_summary = validate_and_deduplicate_findings(
+            findings, self.tools.observations, self.activated, _associate_overlapping_interpretations)
+        remediation_plan = build_remediation_plan(findings)
         page_map = self.tools.pages
         external_hosts = set()
-        parameters, forms, scripts, cookies, api_routes, tech = set(), [], set(), [], [], set()
+        parameters, forms, scripts, cookies, api_routes, tech, redirects_observed = (
+            set(), [], set(), [], [], set(), []
+        )
         dns_records, dns_results, tls_details = {}, {}, None
         inconclusive = []
         for page in page_map.values():
@@ -946,10 +1082,18 @@ class AssessmentAgent:
             cookies.extend(x for x in _as_list(page.get("cookies")) if isinstance(x, dict))
             external_hosts.update(x for x in _as_list(page.get("external_link_hosts")) if isinstance(x, str))
             external_hosts.update(x for x in _as_list(page.get("external_script_hosts")) if isinstance(x, str))
+            for gen in _as_list(page.get("meta_generators")):
+                if isinstance(gen, str) and gen:
+                    tech.add(f"meta-generator: {gen}")
+            for redir in _as_list(page.get("redirects")):
+                if isinstance(redir, dict):
+                    redirects_observed.append({"from": page.get("url", ""), **redir})
             for header in _as_list(page.get("headers")):
                 if isinstance(header, (list, tuple)) and len(header) == 2:
                     name, value = header
-                    if isinstance(name, str) and name.lower() in ("server", "x-powered-by"):
+                    if isinstance(name, str) and name.lower() in (
+                            "server", "x-powered-by", "x-aspnet-version",
+                            "x-aspnetmvc-version", "x-generator", "via"):
                         tech.add(f"{name}: {value}")
         for item in self.tools.observations:
             if item["tool"] == "lookup_dns":
@@ -1025,6 +1169,11 @@ class AssessmentAgent:
         inventory = _build_url_inventory(page_map, self.tools.observations, target=target,
                                          allowed_hosts=self.tools.allowed_hosts,
                                          allow_private_lab=self.tools.allow_private_lab)
+        endpoint_inventory = build_endpoint_inventory(
+            page_map, self.tools.observations,
+            target=target, allowed_hosts=self.tools.allowed_hosts,
+            allow_private_lab=self.tools.allow_private_lab,
+            validator=_validate_url, display_fn=_safe_display_url)
         checks = {item["tool"] for item in self.tools.observations}
         candidate_pages = len({
             entry["url"]
@@ -1135,6 +1284,15 @@ class AssessmentAgent:
                 "tool": "inspect_tls", "source": "bootstrap", "outcome": "skipped",
                 "evidence_id": "", "evidence_ids": [], "url": target.url,
                 "error": "not applicable: target origin uses HTTP"})
+        ep_summary = endpoint_inventory["summary"]
+        coverage_by_category = {
+            exp["id"]: {
+                "required": exp["required"],
+                "satisfied": exp["satisfied"],
+                "detail": exp.get("detail", ""),
+            }
+            for exp in _as_list(coverage.get("expectations")) if isinstance(exp, dict)
+        }
         report = {
             "assessment_id": self._assessment_id,
             "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -1144,13 +1302,24 @@ class AssessmentAgent:
             "authorization": {"attested": True, "attester": self._attester},
             "provider": dict(self.provider.provider_info),
             "executive_summary": {"findings_total": len(findings),
-                                  "confirmed_observations": sum(1 for f in findings if f.get("classification") == "confirmed_observation"),
-                                  "potential_interpretations": sum(1 for f in findings if f.get("classification") == "potential_model_interpretation"),
-                                  "pages_fetched": len(page_map), "http_requests_used": self.budget.http_requests_used,
+                                  "confirmed_observations": validation_summary["confirmed_observations"] + validation_summary["informational_observations"],
+                                  "informational_observations": validation_summary["informational_observations"],
+                                  "potential_interpretations": validation_summary["potential_interpretations"],
+                                  "contextual_interpretations": validation_summary["contextual_interpretations"],
+                                  "rejected_findings": validation_summary["rejected_count"],
+                                  "duplicates_merged": validation_summary["duplicates_merged"],
+                                  "pages_fetched": len(page_map),
+                                  "endpoints_total": ep_summary["total"],
+                                  "endpoints_verified": ep_summary["verified_count"],
+                                  "endpoints_unverified": ep_summary["unverified_count"],
+                                  "http_requests_used": self.budget.http_requests_used,
                                   "agent_completed": self._completed,
                                   "coverage_status": completion["coverage_status"],
                                   "coverage_completed": completion["coverage_completed"]},
             "completion": completion,
+            "coverage_by_category": coverage_by_category,
+            "validation_summary": validation_summary,
+            "remediation_plan": remediation_plan,
             "agent_summary": {"text": model_notes.get("summary", ""),
                               "label": "Model-authored summary; the evidence list is authoritative."},
             "methodology": [
@@ -1158,15 +1327,17 @@ class AssessmentAgent:
                 "Fetch the supplied homepage, perform a TLS handshake for HTTPS targets, and retrieve robots.txt and sitemap.xml.",
                 "Use one OmniRoute function call per loop turn to select skills and the next justified read-only check from recorded observations.",
                 "Follow same-origin links within configured page, depth, request, time, and response limits; do not submit forms or execute JavaScript/API operations.",
-                "Separate deterministic observations from model-proposed potential interpretations; every finding cites recorded evidence IDs.",
+                "Validate findings against recorded evidence hashes, prevent unsupported severity escalation, deduplicate overlaps, and separate deterministic observations from unconfirmed model interpretations.",
             ],
             "attack_surface": {"pages": [{k: v for k, v in page.items() if not k.startswith("_")}
                                          for page in page_map.values() if isinstance(page, dict)],
                                "routes_and_links": [entry["url"] for entry in inventory["verified_fetched"]],
                                "routes_and_links_deprecated": (
-                                   "Deprecated: use url_inventory. This field now lists only "
+                                   "Deprecated: use url_inventory / endpoint_inventory. This field now lists only "
                                    "verified fetched URLs, never discovered candidates."),
                                "url_inventory": inventory,
+                               "endpoint_inventory": endpoint_inventory,
+                               "redirects_observed": redirects_observed,
                                "dns_records": dns_records, "dns_results": dns_results, "tls": tls_details,
                                "query_parameter_names": sorted(parameters), "forms": forms,
                                "forms_submitted": False, "scripts": sorted(scripts),
@@ -1179,13 +1350,19 @@ class AssessmentAgent:
             "checks_executed": checks_executed,
             "model_response_events": list(self._model_response_events),
             "findings": findings,
+            "contextual_interpretations": contextual_interpretations,
             "errors_and_inconclusive": inconclusive + [
                 {"tool": "model_response",
                  "error": "Model returned an empty/text-only response with no valid tool call"
                           + ("; stopped after one corrective turn." if event.get("corrective_attempted")
                              else "; one corrective turn was requested."),
                  "evidence_id": "", "classification": "error"}
-                for event in self._model_response_events],
+                for event in self._model_response_events] + [
+                {"tool": "finding_validation",
+                 "error": f"Rejected unsupported finding '{r.get('title', '')}': {r.get('reason', '')}",
+                 "evidence_id": "", "classification": "validation_rejected"}
+                for r in validation_summary.get("rejected_findings", [])
+            ],
             "unsupported_checks": list(dict.fromkeys(unsupported + [x for x in _as_list(model_notes.get("limitations", [])) if isinstance(x, str)])),
             "coverage": {"pages_fetched": len(page_map), "pages_budget": self.budget.max_pages,
                          "http_requests_used": self.budget.http_requests_used,
@@ -1220,10 +1397,34 @@ class AssessmentAgent:
             provenance={"provider": self.provider.provider_info, "mode": report["mode"],
                         "assessment_id": self._assessment_id},
         )
+        from ..models import Finding
+        det_model_findings = [
+            Finding(
+                check=str(f.get("check", "") or "observation"),
+                title=str(f.get("title", "")),
+                severity=str(f.get("severity", "Informational")),
+                severity_basis=str(f.get("severity_basis", "deterministic_catalogue")),
+                observed=str(f.get("observed", f.get("explanation", ""))),
+                expected=str(f.get("expected", "")),
+                remediation=str(f.get("remediation", "")),
+            )
+            for f in report["findings"]
+            if isinstance(f, dict) and f.get("classification") == "confirmed_observation"
+        ]
         aggregate.finish(
-            result={"observations": redacted_observations, "findings": report["findings"],
-                    "attack_surface": report["attack_surface"], "coverage": report["coverage"],
+            result={"observations": redacted_observations,
+                    "findings": report["findings"],
+                    "contextual_interpretations": report.get("contextual_interpretations", []),
+                    "validation_summary": report.get("validation_summary", {}),
+                    "remediation_plan": report.get("remediation_plan", []),
+                    "attack_surface": report["attack_surface"],
+                    "endpoint_inventory": report["attack_surface"].get("endpoint_inventory", {}),
+                    "checks_executed": report.get("checks_executed", []),
+                    "coverage": report["coverage"],
+                    "completion": report["completion"],
+                    "coverage_by_category": report.get("coverage_by_category", {}),
                     "skills_activated": report["skills_activated"]},
+            findings=det_model_findings,
             errors=[x["error"] for x in report["errors_and_inconclusive"]],
             arguments=[_safe_display_url(self.tools.target.url)],
             resolved=self._resolved_addresses,
@@ -1258,10 +1459,13 @@ class AssessmentAgent:
                     f"- Model: {md_escape(report['provider'].get('model', ''))} via {md_escape(report['provider'].get('provider', ''))}",
                     f"- Mode: {md_escape(report['mode'])}",
                     f"- Authorized hosts: {md_escape(', '.join(report['authorized_scope']['exact_hosts']))}",
-                    f"- Coverage: {report['coverage']['pages_fetched']}/{report['coverage']['pages_budget']} pages; {report['coverage']['http_requests_used']}/{report['coverage']['http_request_budget']} HTTP requests; depth ≤{report['coverage']['crawl_depth_budget']}; {report['coverage']['agent_iterations']}/{report['coverage']['agent_iteration_budget']} model iterations; {report['coverage']['duration_seconds']}s", "",
+                    f"- Observed execution: {report['coverage']['pages_fetched']} pages fetched; {report['coverage']['http_requests_used']} HTTP requests; {report['coverage']['agent_iterations']} model iterations. Maximum budgets: {report['coverage']['pages_budget']} pages, {report['coverage']['http_request_budget']} HTTP requests, depth ≤{report['coverage']['crawl_depth_budget']}, {report['coverage']['agent_iteration_budget']} iterations; {report['coverage']['duration_seconds']}s elapsed.", "",
                     "## Executive summary", "",
                     f"- Deterministic observations (not necessarily vulnerabilities): {report['executive_summary']['confirmed_observations']}",
                     f"- Potential model interpretations (unconfirmed): {report['executive_summary']['potential_interpretations']}",
+                    f"- Contextual interpretations associated with deterministic observations: {report['executive_summary']['contextual_interpretations']}",
+                    f"- Validation summary: duplicates merged: {report['executive_summary'].get('duplicates_merged', 0)}; rejected unsupported findings: {report['executive_summary'].get('rejected_findings', 0)}",
+                    f"- Endpoints: {report['executive_summary'].get('endpoints_total', 0)} total ({report['executive_summary'].get('endpoints_verified', 0)} verified, {report['executive_summary'].get('endpoints_unverified', 0)} unverified)",
                     f"- Agent completed: {report['executive_summary']['agent_completed']}",
                     f"- Coverage status: {md_escape(completion['coverage_status'])} "
                     f"(coverage_completed: {completion['coverage_completed']}; "
@@ -1270,11 +1474,13 @@ class AssessmentAgent:
                      if completion["coverage_unmet"] else
                      "- Coverage expectations: all required expectations met"),
                     f"- Completion reason: {md_escape(completion['reason'])}",
-                    f"- Budget usage: {completion['budget_usage']['http_requests_used']}/{completion['budget_usage']['http_requests_budget']} HTTP requests; "
-                    f"{completion['budget_usage']['pages_fetched']}/{completion['budget_usage']['pages_budget']} pages; "
-                    f"{completion['budget_usage']['iterations_used']}/{completion['budget_usage']['iterations_budget']} iterations; "
-                    f"{completion['budget_usage']['duration_seconds']}s elapsed",
+                    f"- Maximum budgets remaining: {completion['budget_usage']['http_requests_remaining']} HTTP requests; "
+                    f"{completion['budget_usage']['pages_remaining']} pages; "
+                    f"{completion['budget_usage']['iterations_remaining']} model iterations; "
+                    f"{completion['budget_usage']['duration_remaining_seconds']}s; "
+                    f"used {completion['budget_usage']['duration_seconds']}s elapsed",
                     f"- Summary ({md_escape(report['agent_summary']['label'])}): {md_escape(report['agent_summary']['text'])}"]
+        md_lines += ["", "Configured page, request, depth, and iteration values are maximum budgets. Unused budget does not mean additional pages or checks were examined."]
         failure = report.get("provider_failure")
         if failure:
             md_lines += [
@@ -1292,6 +1498,8 @@ class AssessmentAgent:
             ]
         md_lines += ["", "## Assessment methodology", ""]
         md_lines += [f"- {md_escape(x)}" for x in report["methodology"]]
+        ep_inv = report["attack_surface"]["endpoint_inventory"]
+        ep_sum = ep_inv["summary"]
         md_lines += ["", "## Target and authorized scope", "",
                      f"- Target: {md_escape(report['target'])}",
                      f"- Exact authorized hosts: {md_escape(', '.join(report['authorized_scope']['exact_hosts']))}",
@@ -1299,6 +1507,9 @@ class AssessmentAgent:
                      md_escape(report["authorization"]["attester"]), "",
                      "## Attack surface inventory", "",
                      f"- Pages fetched: {len(report['attack_surface']['pages'])}",
+                     f"- Endpoint inventory: {ep_sum['total']} total ({ep_sum['verified_count']} verified fetched, {ep_sum['unverified_count']} unverified; API candidates: {ep_sum['api_candidates_total']} total, {ep_sum['api_candidates_verified']} verified, {ep_sum['api_candidates_unverified']} unverified)",
+                     f"- Endpoint verification breakdown: {md_escape(json.dumps(ep_sum['by_verification_status'], sort_keys=True))}",
+                     f"- Discovery source breakdown: {md_escape(json.dumps(ep_sum['by_source'], sort_keys=True))}",
                      f"- URL inventory: {len(report['attack_surface']['url_inventory']['verified_fetched'])} verified fetched; "
                      f"{len(report['attack_surface']['url_inventory']['discovered_links'])} discovered links; "
                      f"{len(report['attack_surface']['url_inventory']['sitemap_urls'])} sitemap URLs; "
@@ -1306,9 +1517,23 @@ class AssessmentAgent:
                      f"- Query parameter names: {md_escape(', '.join(report['attack_surface']['query_parameter_names']) or 'none')}",
                      f"- Authentication interfaces: {md_escape(', '.join(report['attack_surface']['authentication_interfaces']) or 'none identified')}",
                      f"- Scripts: {md_escape(', '.join(report['attack_surface']['scripts']) or 'none identified')}",
+                     f"- Redirects observed: {len(report['attack_surface'].get('redirects_observed', []))}",
                      f"- API endpoints: {len(report['attack_surface']['api_endpoints'])}",
                      f"- External dependency hosts observed (not contacted): {md_escape(', '.join(report['attack_surface']['external_dependency_hosts_observed']) or 'none')}",
                      f"- Technologies: {md_escape(', '.join(report['attack_surface']['technology_indicators']) or 'none identified')}"]
+        md_lines += ["", "### Assessment coverage by category", ""]
+        md_lines += [f"- `{md_escape(cat)}`: required={info['required']}, satisfied={info['satisfied']}" +
+                     (f" — {md_escape(info['detail'])}" if info.get("detail") else "")
+                     for cat, info in sorted(report.get("coverage_by_category", {}).items())] or ["- None recorded."]
+        md_lines += ["", "### Endpoint inventory (verified vs inferred vs unverified)", ""]
+        md_lines += [
+            f"- {md_escape(ep['url'])} [{md_escape(ep['verification_status'])}; {md_escape(ep['category'])}; "
+            f"assessment: {md_escape(ep['assessment_status'])}] "
+            f"(methods: {md_escape(', '.join(ep['methods']) or 'unknown')} [{md_escape(ep['method_confidence'])}]; "
+            f"sources: {md_escape(', '.join(ep['sources']))}; "
+            f"evidence: {md_escape(', '.join(ep['evidence_ids']) or 'none')})"
+            for ep in ep_inv["endpoints"]
+        ] or ["- None recorded."]
         inventory = report["attack_surface"]["url_inventory"]
         for title, key in (("Verified fetched pages", "verified_fetched"),
                            ("Discovered links (not fetched)", "discovered_links"),
@@ -1361,6 +1586,7 @@ class AssessmentAgent:
         for finding in report["findings"]:
             md_lines.extend([f"### [{md_escape(finding.get('severity', 'Informational'))}] {md_escape(finding.get('title', ''))}",
                              f"- Classification: {md_escape(finding.get('classification', ''))}",
+                             f"- Validation status: {md_escape(finding.get('validation_status', ''))} (nature: {md_escape(finding.get('finding_nature', ''))}; exploitability proven: {finding.get('exploitability_proven', False)})",
                              f"- Confidence: {md_escape(finding.get('confidence', 'high'))}",
                              f"- Affected URL: {md_escape(finding.get('affected_url', ''))}",
                              f"- Impact: {md_escape(finding.get('impact', ''))}",
@@ -1370,10 +1596,25 @@ class AssessmentAgent:
                              f"skill activated during assessment: {finding.get('skill_activated')}; "
                              f"legacy skill field: {md_escape(finding.get('skill', ''))})",
                              f"- Observed / analysis: {md_escape(finding.get('observed', finding.get('explanation', '')))}",
-                             f"- Evidence: {md_escape(', '.join(finding.get('evidence_ids', [])))}"])
+                             f"- Evidence: {md_escape(', '.join(finding.get('evidence_ids', [])))}"
+                             + (f" (hashes: {md_escape(', '.join(f'{k}:{v[:12]}' for k, v in sorted((finding.get('evidence_hashes') or {}).items())))})"
+                                if finding.get("evidence_hashes") else "")])
             if finding.get("remediation"):
                 md_lines.append(f"- Remediation: {md_escape(finding['remediation'])}")
+        if report.get("contextual_interpretations"):
+            md_lines += ["", "## Contextual model interpretations (unconfirmed; associated with observations above)", ""]
+            for item in report["contextual_interpretations"]:
+                related = ", ".join(x.get("check", "") for x in item.get("related_deterministic_findings", []))
+                md_lines.append(f"- {md_escape(item.get('title', 'Interpretation'))}: {md_escape(item.get('explanation', ''))} Related checks: {md_escape(related)}. Evidence: {md_escape(', '.join(item.get('evidence_ids', [])))}")
             md_lines.append("")
+        md_lines += ["", "## Prioritized remediation recommendations", ""]
+        md_lines += [
+            f"- P{item['priority']} [{md_escape(item['severity'])}; {md_escape(item['classification'])}]: "
+            f"{md_escape(item['recommendation'])} "
+            f"(findings: {md_escape(', '.join(item['related_titles']))}; "
+            f"evidence: {md_escape(', '.join(item['evidence_ids']))})"
+            for item in report.get("remediation_plan", [])
+        ] or ["- None recorded."]
         md_lines += ["", "## Inconclusive checks", ""]
         md_lines += [f"- {md_escape(x['tool'])}" +
                      (f" [{md_escape(x.get('category'))}]" if x.get("category") else "") +
@@ -1395,6 +1636,9 @@ class AssessmentAgent:
         frows = "".join("<section><h3>[" + html.escape(f.get("severity", "")) + "] " +
                         html.escape(f.get("title", "")) + "</h3><p>" +
                         "Classification: " + html.escape(f.get("classification", "")) +
+                        " · Validation: " + html.escape(f.get("validation_status", "")) +
+                        " · Nature: " + html.escape(f.get("finding_nature", "")) +
+                        " · Exploitability proven: " + html.escape(str(f.get("exploitability_proven", False))) +
                         " · Confidence: " + html.escape(f.get("confidence", "")) + "</p><p>" +
                         "Impact: " + html.escape(f.get("impact", "")) + "</p><p>" +
                         "Observed / analysis: " + html.escape(f.get("observed", f.get("explanation", ""))) +
@@ -1403,7 +1647,9 @@ class AssessmentAgent:
                         " · Origin: " + html.escape(f.get("origin", "")) +
                         " · Skill activated during assessment: " + html.escape(str(f.get("skill_activated"))) +
                         " · Legacy skill field: " + html.escape(f.get("skill", "")) + "</p><p>Evidence: " +
-                        html.escape(", ".join(f.get("evidence_ids", []))) + "</p></section>"
+                        html.escape(", ".join(f.get("evidence_ids", []))) +
+                        (html.escape(" (hashes: " + ", ".join(f"{k}:{v[:12]}" for k, v in sorted((f.get("evidence_hashes") or {}).items())) + ")")
+                         if f.get("evidence_hashes") else "") + "</p></section>"
                         for f in report["findings"])
         list_html = lambda values: "".join("<li>" + html.escape(str(value)) + "</li>" for value in values) or "<li>None recorded.</li>"
         surface = report["attack_surface"]
@@ -1463,11 +1709,15 @@ class AssessmentAgent:
         completion_html = ("<p>Assessment ID: " + html.escape(report["assessment_id"]) + "</p>" +
                            "<p>Agent completed: " + html.escape(str(report["executive_summary"]["agent_completed"])) +
                            " (completion reason: " + html.escape(str(completion["reason"])) + ")</p>" +
-                           "<p>Budget usage: " + html.escape(
-                               f"{_budget.get('http_requests_used')}/{_budget.get('http_requests_budget')} HTTP requests; "
-                               f"{_budget.get('pages_fetched')}/{_budget.get('pages_budget')} pages; "
-                               f"{_budget.get('iterations_used')}/{_budget.get('iterations_budget')} iterations; "
+                           "<p>Observed execution: " + html.escape(
+                               f"{_budget.get('pages_fetched')} pages fetched; "
+                               f"{_budget.get('http_requests_used')} HTTP requests; "
+                               f"{_budget.get('iterations_used')} model iterations. "
+                               f"Maximum budgets: {_budget.get('pages_budget')} pages, "
+                               f"{_budget.get('http_requests_budget')} requests, "
+                               f"{_budget.get('iterations_budget')} iterations; "
                                f"{_budget.get('duration_seconds')}s elapsed") + "</p>" +
+                           "<p>Configured page, request, depth, and iteration values are maximum budgets. Unused budget does not mean additional pages or checks were examined.</p>" +
                            "<p>Assessment completeness: " + html.escape(
                                "coverage requirements satisfied" if completion.get("coverage_completed")
                                else "partial — required coverage expectations were not all met; treat findings as a partial assessment") + "</p>" +
@@ -1478,6 +1728,24 @@ class AssessmentAgent:
                             if completion["coverage_unmet"] else
                             "<p>Coverage expectations: all required expectations met</p>"))
         evidence_summary = "Aggregate evidence run " + report["aggregate_evidence_ref"]["run_id"] + "; SHA-256 " + report["aggregate_evidence_ref"]["sha256"]
+        ep_inv_html_data = surface["endpoint_inventory"]
+        ep_sum_html = ep_inv_html_data["summary"]
+        ep_list_html = list_html([
+            f"{ep['url']} [{ep['verification_status']}; {ep['category']}; assessment: {ep['assessment_status']}] "
+            f"(methods: {', '.join(ep['methods']) or 'unknown'} [{ep['method_confidence']}]; "
+            f"sources: {', '.join(ep['sources'])}; evidence: {', '.join(ep['evidence_ids']) or 'none'})"
+            for ep in ep_inv_html_data["endpoints"]
+        ])
+        cov_cat_html = list_html([
+            f"{cat}: required={info['required']}, satisfied={info['satisfied']}"
+            + (f" — {info['detail']}" if info.get("detail") else "")
+            for cat, info in sorted(report.get("coverage_by_category", {}).items())
+        ])
+        remediation_html = list_html([
+            f"P{item['priority']} [{item['severity']}; {item['classification']}]: {item['recommendation']} "
+            f"(findings: {', '.join(item['related_titles'])}; evidence: {', '.join(item['evidence_ids'])})"
+            for item in report.get("remediation_plan", [])
+        ])
         html_path.write_text("<!doctype html><html lang='en'><meta charset='utf-8'><title>CyberOps assessment</title>" +
                              "<style>body{font:16px system-ui;max-width:60rem;margin:2rem auto;padding:0 1rem}section{border:1px solid #ccc;padding:1rem;margin:1rem 0}code{overflow-wrap:anywhere}</style><body><h1>CyberOps Assessment</h1><p>" +
                              html.escape(report["target"]) + "</p><p>Model: " + html.escape(report["provider"].get("model", "")) +
@@ -1486,26 +1754,48 @@ class AssessmentAgent:
                              str(report["executive_summary"]["confirmed_observations"]) +
                              " (not necessarily vulnerabilities); potential interpretations: " +
                              str(report["executive_summary"]["potential_interpretations"]) +
+                             "; contextual interpretations: " + str(report["executive_summary"]["contextual_interpretations"]) +
+                             "; duplicates merged: " + str(report["executive_summary"].get("duplicates_merged", 0)) +
+                             "; rejected findings: " + str(report["executive_summary"].get("rejected_findings", 0)) +
                              "</p><p>Model-generated summary (" + html.escape(report["agent_summary"]["label"]) + "): " +
                              html.escape(report["agent_summary"]["text"]) + "</p>" + completion_html + failure_html +
                              "<h2>Methodology</h2><ul>" + methods_html + "</ul>" +
                              "<h2>Authorized scope</h2><p>" + html.escape(", ".join(report["authorized_scope"]["exact_hosts"])) +
                              "</p><h2>Attack surface</h2><p>Pages: " + str(len(surface["pages"])) +
+                             "; Endpoints: " + str(ep_sum_html["total"]) + " total (" +
+                             str(ep_sum_html["verified_count"]) + " verified, " +
+                             str(ep_sum_html["unverified_count"]) + " unverified; API candidates: " +
+                             str(ep_sum_html["api_candidates_total"]) + " total, " +
+                             str(ep_sum_html["api_candidates_verified"]) + " verified, " +
+                             str(ep_sum_html["api_candidates_unverified"]) + " unverified)" +
+                             "; Verification breakdown: " + html.escape(json.dumps(ep_sum_html["by_verification_status"], sort_keys=True)) +
+                             "; Discovery source breakdown: " + html.escape(json.dumps(ep_sum_html["by_source"], sort_keys=True)) +
                              "; URL inventory: " + str(len(inventory["verified_fetched"])) + " verified fetched, " +
                              str(len(inventory["discovered_links"])) + " discovered, " +
                              str(len(inventory["sitemap_urls"])) + " sitemap, " +
                              str(len(inventory["unverified_references"])) + " unverified JS references" +
                              "; API endpoints: " + str(len(surface["api_endpoints"])) +
+                             "; Redirects observed: " + str(len(surface.get("redirects_observed", []))) +
                              "; query names: " + html.escape(", ".join(surface["query_parameter_names"])) +
                              "; scripts: " + html.escape(", ".join(surface["scripts"])) +
+                             "; technologies: " + html.escape(", ".join(surface["technology_indicators"])) +
                              "; external dependency hosts observed: " + html.escape(", ".join(surface["external_dependency_hosts_observed"])) +
-                             "</p>" + inventory_html + "<h3>Pages</h3><ul>" + pages_html +
+                             "</p><h3>Assessment coverage by category</h3><ul>" + cov_cat_html +
+                             "</ul><h3>Endpoint inventory</h3><ul>" + ep_list_html +
+                             "</ul>" + inventory_html + "<h3>Pages</h3><ul>" + pages_html +
                              "</ul><h3>API endpoints</h3><ul>" + api_html + "</ul><h3>Security headers</h3><ul>" + header_html +
                              "</ul><h3>Forms (not submitted)</h3><ul>" + forms_html +
                              "</ul><h3>Cookies (values not stored)</h3><ul>" + cookies_html + "</ul><h3>DNS</h3><ul>" + dns_html +
                              "</ul><h2>Skills activated</h2><ul>" + skills_html + "</ul><h2>Checks executed</h2><ul>" + checks_html +
                              "</ul><h2>Findings</h2>" + (frows or "<p>None recorded.</p>") +
-                             "<h2>Inconclusive</h2><ul>" + inconclusive_html + "</ul><h2>Unsupported / not checked</h2><ul>" +
+                             ("<h2>Contextual model interpretations (unconfirmed)</h2><ul>" + "".join(
+                                 "<li>" + html.escape(x.get("title", "Interpretation")) + ": " +
+                                 html.escape(x.get("explanation", "")) + "; associated checks: " +
+                                 html.escape(", ".join(y.get("check", "") for y in x.get("related_deterministic_findings", []))) +
+                                 "; evidence: " + html.escape(", ".join(x.get("evidence_ids", []))) + "</li>"
+                                 for x in report.get("contextual_interpretations", [])) + "</ul>" if report.get("contextual_interpretations") else "") +
+                             "<h2>Prioritized remediation recommendations</h2><ul>" + remediation_html +
+                             "</ul><h2>Inconclusive</h2><ul>" + inconclusive_html + "</ul><h2>Unsupported / not checked</h2><ul>" +
                              unsupported_html + "</ul><h2>Evidence</h2><p>" + html.escape(evidence_summary) + "</p><ul>" + rows +
                              "</ul></body></html>", encoding="utf-8")
         return json_path, md_path, html_path
